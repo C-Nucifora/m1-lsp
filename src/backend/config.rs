@@ -45,6 +45,43 @@ impl Backend {
         }
     }
 
+    /// Moving the evaluation cursor or toggling value hints needs no disk
+    /// config reload, diagnostics pass, or simulation rebuild. Keep the normal
+    /// path for malformed settings and explicit resends of the same settings.
+    pub(super) fn update_eval_view(&self, settings: &serde_json::Value) -> bool {
+        let current = self.editor_settings.read().unwrap();
+        let Some(previous) = current.as_ref().and_then(|value| value.as_object()) else {
+            return false;
+        };
+        let Some(next) = settings.as_object() else {
+            return false;
+        };
+        if previous.len() != next.len()
+            || previous
+                .iter()
+                .any(|(key, value)| key != "eval" && next.get(key) != Some(value))
+        {
+            return false;
+        }
+        let Some(eval) = next.get("eval") else {
+            return false;
+        };
+        let Ok(view) = serde_json::from_value::<EvalConfig>(eval.clone()) else {
+            return false;
+        };
+        let mut active = self.eval_config.write().unwrap();
+        if !active.enabled
+            || !view.enabled
+            || active.scenario != view.scenario
+            || active.log != view.log
+            || *active == view
+        {
+            return false;
+        }
+        *active = view;
+        true
+    }
+
     /// Re-resolve config against the last known root (used by
     /// `didChangeConfiguration`, which carries new editor settings but no root).
     pub(super) fn reapply_config(&self) {

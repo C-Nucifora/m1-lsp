@@ -49,9 +49,8 @@ pub struct EvalContext<'a> {
     /// Whether expression-level hover (E5) may key into [`Trace::exprs`] by byte
     /// offset. [`Trace::exprs`] offsets are the evaluator's view of the **saved**
     /// script, so they only line up with the open buffer when it is
-    /// unmodified-since-load; the backend sets this `false` once the buffer is
-    /// edited (a known limitation, documented in the eval plan). Channel hover
-    /// (E4) is path-keyed and unaffected by this flag.
+    /// unmodified. The backend omits the entire evaluation context for an
+    /// edited buffer. Path-based channel lookup does not depend on this flag.
     pub expr_offsets_valid: bool,
 }
 
@@ -1144,7 +1143,7 @@ mod tests {
             _ => panic!("expected markup"),
         };
         assert!(md.contains("value: `7`"), "expr value shown: {md}");
-        assert!(md.contains("(@ t=0.02s)"), "expr tick time shown: {md}");
+        assert!(!md.contains("@ t="), "expression time is unknown: {md}");
         // The local's own type/symbol info is still present and shown first.
         assert!(md.contains("`local`"), "local info kept: {md}");
         assert!(
