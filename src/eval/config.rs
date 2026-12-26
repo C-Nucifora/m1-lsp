@@ -14,8 +14,8 @@
 //!             "inlay_values": false } }
 //! ```
 //!
-//! Everything is **off by default**: with no `eval` key (the common case) or an
-//! `eval` key set to `false`, [`EvalConfig::default`] applies and hover/inlay
+//! Everything is **off by default**: with no `eval` key or with
+//! `eval.enabled` set to `false`, [`EvalConfig::default`] applies and hover/inlay
 //! behave exactly as before. A malformed `eval` payload never panics and never
 //! disables the rest of config — it degrades to the disabled default and reports
 //! one human-readable issue line, mirroring
@@ -24,28 +24,37 @@
 use serde::Deserialize;
 use std::path::PathBuf;
 
-/// Which tick of the cached [`m1_eval::Trace`] a hover/inlay value is read from.
-///
-/// This is an LSP-rendering choice, not an m1-eval concept: the evaluator
-/// produces a full per-tick trace and the LSP picks one tick to surface. The
-/// default is the **last** tick — for a settled offline-default run that is the
-/// channel's converged value, which is the most useful single number to show.
+/// Sample to show from an existing trace. Numeric indices start at zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(try_from = "serde_json::Value")]
 pub enum TickPolicy {
-    /// Read the value at the first tick (`t = time[0]`).
+    /// First recorded sample of the selected column.
     First,
-    /// Read the value at the last tick (`t = time[time.len() - 1]`).
+    /// Last recorded sample of the selected column.
     #[default]
     Last,
+    /// An absolute index into the shared time axis.
+    Index(usize),
 }
 
-/// The resolved, LSP-local evaluation configuration.
-///
-/// Deserialised from the `eval` sub-object of the editor-settings JSON. Unknown
-/// keys are ignored (forward-compatibility), but a payload whose *shape* is wrong
-/// (e.g. `enabled` set to a string) is rejected — [`Self::from_editor_settings`]
-/// turns that into a disabled default plus an issue line rather than a panic.
+impl TryFrom<serde_json::Value> for TickPolicy {
+    type Error = &'static str;
+
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            Some("first") => Ok(Self::First),
+            Some("last") => Ok(Self::Last),
+            _ => value
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok())
+                .map(Self::Index)
+                .ok_or("eval.tick must be `first`, `last` or a nonnegative integer"),
+        }
+    }
+}
+
+/// The LSP resolves `eval` separately so invalid values or unknown keys disable
+/// evaluation without interfering with other editor settings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EvalConfig {
@@ -53,7 +62,7 @@ pub struct EvalConfig {
     /// behave exactly as today and no engine is ever built.
     pub enabled: bool,
     /// A configured scenario file (`.toml`/`.json`) — the highest-fidelity
-    /// source of evaluated values (E2). Relative to the workspace root.
+    /// source of evaluated values (E2). Relative to the project root.
     pub scenario: Option<PathBuf>,
     /// A configured log file (`.csv`; `.ld` only under m1-eval's `ld` feature) —
     /// the counterfactual ground-truth source (E2). Relative to the root.
@@ -181,6 +190,28 @@ mod tests {
                 inlay_values: true,
             }
         );
+    }
+
+    #[test]
+    fn tick_accepts_indices_and_named_samples() {
+        use serde_json::json;
+        for (tick, expected) in [
+            (json!(0), TickPolicy::Index(0)),
+            (json!(42), TickPolicy::Index(42)),
+            (json!("first"), TickPolicy::First),
+            (json!("last"), TickPolicy::Last),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<TickPolicy>(tick).unwrap(),
+                expected
+            );
+        }
+        for tick in [json!(-1), json!(2.5), json!("2"), json!(true), json!(null)] {
+            let settings = json!({"eval": {"enabled": true, "tick": tick}});
+            let (cfg, issues) = EvalConfig::from_editor_settings(Some(&settings));
+            assert!(!cfg.enabled);
+            assert_eq!(issues.len(), 1);
+        }
     }
 
     /// A garbage `eval` payload (wrong value type) degrades to the disabled

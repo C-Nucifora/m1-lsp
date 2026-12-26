@@ -1,11 +1,10 @@
 //! Discovery, loading, caching, and reload of the m1-typecheck Project.
 use crate::eval::Trace;
-use crate::eval::config::EvalConfig;
+use crate::eval::config::{EvalConfig, TickPolicy};
 use crate::eval::engine::{EvalOutcome, Provenance};
 use crate::features::call_hierarchy::CallGraph;
 use m1_typecheck::Project;
 use m1_typecheck::symbols::{Symbol, SymbolKind};
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -239,52 +238,49 @@ fn augment(
     Ok(project)
 }
 
-/// Identifies the inputs a cached [`m1_eval::Trace`] was built from, so a stale
-/// cache entry can be detected on the next request.
-///
-/// The trace is a pure function of two things: the **loaded project model** and
-/// the **resolved [`EvalConfig`]**. The project model has no cheap content hash,
-/// so its identity is tracked by a monotonic *reload generation*
-/// ([`ProjectStore::generation`]) that bumps on every (re)load; the config is
-/// hashed directly (it derives [`Hash`]). When either changes the key differs and
-/// [`ProjectStore::with_eval`] rebuilds. This mirrors how the call-graph cache is
-/// invalidated, but keyed rather than blindly dropped, so a no-op config
-/// re-application does not force a needless rebuild.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Only inputs to the simulation belong in the cache key. Moving to another
+/// tick or toggling value hints changes how the same run is displayed.
+#[derive(Debug, PartialEq, Eq)]
 struct EvalKey {
-    /// The project reload generation the trace was built against.
     generation: u64,
-    /// A hash of the resolved [`EvalConfig`] the trace was built under.
-    config_hash: u64,
+    source: Provenance,
+    // Scenario and log files can change independently of M1 project edits.
+    // Check their metadata without reading an entire log on every hover.
+    stamp: Option<(u64, std::time::SystemTime)>,
 }
 
 impl EvalKey {
-    /// The key for a trace built at reload `generation` under `cfg`.
-    fn new(generation: u64, cfg: &EvalConfig) -> Self {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        cfg.hash(&mut h);
-        EvalKey {
+    fn new(generation: u64, root: &Path, cfg: &EvalConfig) -> Self {
+        let source = Provenance::resolve(root, cfg);
+        let stamp = match &source {
+            Provenance::Scenario(path) | Provenance::Log(path) => std::fs::metadata(path)
+                .ok()
+                .and_then(|file| file.modified().ok().map(|modified| (file.len(), modified))),
+            Provenance::OfflineDefault => None,
+        };
+        Self {
             generation,
-            config_hash: h.finish(),
+            source,
+            stamp,
         }
     }
 }
 
-/// A cached evaluation: the single shared [`m1_eval::Trace`], its provenance (for
-/// honest rendering downstream), and the [`EvalKey`] it was built under. Held in
-/// an `RwLock<Option<…>>` on the store and reused across hover/inlay requests; a
-/// hover never triggers a fresh run unless the key changed (see
-/// [`ProjectStore::with_eval`]).
+/// A request renders this immutable snapshot without holding the cache lock.
+#[derive(Clone)]
+pub(crate) struct EvalSnapshot {
+    pub loaded: Arc<LoadedProject>,
+    pub trace: Arc<Trace>,
+    pub provenance: Provenance,
+}
+
 struct CachedEval {
-    /// The shared trace. `Arc` so a handler can cheaply clone a reference out
-    /// from under the cache lock if it needs to drop the guard before rendering.
-    trace: Arc<Trace>,
-    /// Where the trace came from, carried so rendering can be honest about
-    /// offline-default vs configured values.
-    provenance: Provenance,
-    /// The inputs this trace was built from; a mismatch on the next request
-    /// triggers a rebuild.
+    snapshot: EvalSnapshot,
     key: EvalKey,
+    // A cancelled or stale request must leave these for the next reader.
+    issues: Vec<String>,
+    refresh_inlays: bool,
+    invalid_tick: Option<usize>,
 }
 
 #[derive(Default)]
@@ -307,9 +303,8 @@ pub struct ProjectStore {
     /// the first hover/inlay request after an invalidation and reused by every
     /// subsequent request with the same [`EvalKey`] — so hover/inlay never run a
     /// trace per request. Dropped by [`Self::invalidate_call_graph`] at the same
-    /// edit/open/close/save/reload points as the other per-project caches (the
-    /// backend also drops it on `did_change_configuration`), and superseded when
-    /// the config or reload generation changes the key. `None` until the first
+    /// edit/open/close/save/reload points as the other per-project caches.
+    /// A new source or reload generation supersedes it. `None` until the first
     /// build; `None` again after any invalidation.
     eval_cache: RwLock<Option<CachedEval>>,
     /// Cached call-hierarchy data-flow graph for the loaded project, built lazily
@@ -442,13 +437,11 @@ impl ProjectStore {
     /// caching) the trace with `build` on a cache miss and reusing it on a hit.
     /// Shaped exactly like [`Self::with_call_graph`], so hover/inlay never run a
     /// trace per request: the first request after an invalidation (or after a
-    /// config / reload-generation change) builds once; every subsequent request
+    /// source or project change) builds once. Every subsequent request
     /// with the same `EvalKey` reads the cache.
     ///
-    /// `build` produces an [`EvalOutcome`] (trace + provenance + fail-loud issues);
-    /// only the trace and provenance are cached here. The caller surfaces the
-    /// outcome's `issues` once via `window/logMessage` — but since `build` runs
-    /// only on a miss, those issues are logged once per (re)build, not per hover.
+    /// The caller receives source issues once per build and a tick warning
+    /// once per invalid selection. Neither suppresses ordinary symbol hints.
     ///
     /// `f` receives `None` only when no project is loaded (then `build` never
     /// runs), mirroring [`Self::with_call_graph`]. On a hit or a fresh build it
@@ -466,33 +459,95 @@ impl ProjectStore {
         build: impl FnOnce(&LoadedProject) -> EvalOutcome,
         f: impl FnOnce(Option<(&LoadedProject, &Arc<Trace>, &Provenance)>, &[String]) -> R,
     ) -> R {
-        // Build from an Arc snapshot, holding only the cache lock (#341): a
-        // reload racing the build swaps the project freely, then its
-        // invalidation blocks on the cache lock until the build stores — so a
-        // stale trace never outlives the invalidation that supersedes it.
-        let Some(lp) = self.snapshot() else {
+        let Some(snapshot) = self.eval_snapshot(cfg, None, build) else {
             return f(None, &[]);
         };
-        let lp = lp.as_ref();
-        let key = EvalKey::new(self.generation.load(Ordering::Acquire), cfg);
-        let mut cache = self.eval_cache.write().unwrap();
-        // Rebuild on a miss or a stale key (config or reload generation changed).
-        // The build's fail-loud issues (e.g. a configured scenario that failed
-        // and fell back to the offline default) are handed to `f` on exactly the
-        // request that rebuilt — never dropped (a configured-source fallback
-        // used to be completely silent), never repeated on cache hits.
-        let mut fresh_issues: Vec<String> = Vec::new();
-        if cache.as_ref().map(|c| c.key) != Some(key) {
-            let outcome = build(lp);
-            fresh_issues = outcome.issues;
-            *cache = Some(CachedEval {
-                trace: Arc::new(outcome.trace),
-                provenance: outcome.provenance,
-                key,
-            });
+        let (issues, _) = self.finish_eval(&snapshot, cfg.tick).unwrap_or_default();
+        f(
+            Some((&snapshot.loaded, &snapshot.trace, &snapshot.provenance)),
+            &issues,
+        )
+    }
+
+    /// Keep the ownership check and the evaluator on the same project
+    /// snapshot. The sorted script list excludes symlinks. Checking the
+    /// nearest project marker also catches a project created since discovery.
+    pub(crate) fn eval_snapshot(
+        &self,
+        cfg: &EvalConfig,
+        script: Option<&Path>,
+        build: impl FnOnce(&LoadedProject) -> EvalOutcome,
+    ) -> Option<EvalSnapshot> {
+        let (lp, generation) = self.snapshot_with_generation()?;
+        if let Some(path) = script
+            && (lp
+                .script_files
+                .binary_search_by(|file| file.as_path().cmp(path))
+                .is_err()
+                || !belongs_to_project(&lp.root, path))
+        {
+            return None;
         }
-        let cached = cache.as_ref().expect("just built or hit");
-        f(Some((lp, &cached.trace, &cached.provenance)), &fresh_issues)
+        let key = EvalKey::new(generation, &lp.root, cfg);
+        let mut cache = self.eval_cache.write().unwrap();
+        if let Some(cached) = cache.as_ref()
+            && cached.key == key
+        {
+            return Some(cached.snapshot.clone());
+        }
+
+        // File edits can be discovered by a hover before the editor asks for
+        // hints again. Initial loads and cache hits need no refresh request.
+        let refresh_inlays = cache.as_ref().is_some_and(|old| {
+            old.key.generation == generation
+                && old.key.source == key.source
+                && old.key.stamp != key.stamp
+        });
+        let outcome = build(&lp);
+        let snapshot = EvalSnapshot {
+            loaded: lp,
+            trace: Arc::new(outcome.trace),
+            provenance: outcome.provenance,
+        };
+        *cache = Some(CachedEval {
+            key,
+            snapshot: snapshot.clone(),
+            issues: outcome.issues,
+            refresh_inlays,
+            invalid_tick: None,
+        });
+        Some(snapshot)
+    }
+
+    /// Claim notices only after the handler has verified the document and
+    /// selected tick. A newer trace can supersede this one without a config edit.
+    pub(crate) fn finish_eval(
+        &self,
+        snapshot: &EvalSnapshot,
+        tick: TickPolicy,
+    ) -> Option<(Vec<String>, bool)> {
+        let mut cache = self.eval_cache.write().unwrap();
+        let cached = cache.as_mut()?;
+        if !Arc::ptr_eq(&cached.snapshot.trace, &snapshot.trace) {
+            return None;
+        }
+        let mut issues = std::mem::take(&mut cached.issues);
+        let count = snapshot.trace.time.len();
+        if let TickPolicy::Index(index) = tick
+            && count > 0
+            && index >= count
+        {
+            if cached.invalid_tick != Some(index) {
+                issues.push(format!(
+                    "Tick {index} is outside this trace. Select a tick from 0 to {}.",
+                    count - 1
+                ));
+                cached.invalid_tick = Some(index);
+            }
+        } else {
+            cached.invalid_tick = None;
+        }
+        Some((issues, std::mem::take(&mut cached.refresh_inlays)))
     }
 
     /// Drop the cross-script analysis cache so the next diagnostics/type request
@@ -1463,6 +1518,63 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mini")
     }
 
+    #[test]
+    fn eval_checks_script_ownership_even_on_a_cache_hit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("active");
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        write_project(&root);
+        let owned = nested.join("Update.m1scr");
+        let outside = tmp.path().join("Update.m1scr");
+        for path in [&owned, &outside] {
+            std::fs::write(path, "local x = 1;\n").unwrap();
+        }
+        let store = ProjectStore::new();
+        assert!(store.discover_and_load(&root).unwrap());
+        let cfg = EvalConfig::default();
+        let lookup = |path: &Path| {
+            store.eval_snapshot(&cfg, Some(path), |lp| crate::eval::evaluate(lp, &cfg))
+        };
+        assert!(lookup(&owned).is_some());
+        assert!(lookup(&outside).is_none());
+        // The editor may not have delivered the new project marker event yet.
+        write_project(&nested);
+        assert!(lookup(&owned).is_none());
+    }
+
+    #[test]
+    fn only_current_requests_claim_source_warnings_and_refresh_once() {
+        let store = ProjectStore::new();
+        assert!(store.discover_and_load(&mini_dir()).unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("scenario.toml");
+        let cfg = EvalConfig {
+            enabled: true,
+            scenario: Some(path.clone()),
+            ..EvalConfig::default()
+        };
+        let request = || {
+            store
+                .eval_snapshot(&cfg, None, |lp| crate::eval::evaluate(lp, &cfg))
+                .unwrap()
+        };
+        let missing = request();
+        std::fs::write(path, "mode = ?").unwrap();
+        let cancelled = request();
+        assert!(store.finish_eval(&missing, cfg.tick).is_none());
+        let current = request();
+        assert!(Arc::ptr_eq(&cancelled.trace, &current.trace));
+        let (issues, refresh) = store.finish_eval(&current, TickPolicy::Index(1)).unwrap();
+        assert!(refresh);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].contains("failed to parse"));
+        assert_eq!(
+            store.finish_eval(&request(), cfg.tick),
+            Some((vec![], false))
+        );
+    }
+
     // E3: two `with_eval` calls in a row build the trace exactly once — the second
     // hits the cache. A shared build counter proves no second run happened.
     #[test]
@@ -1495,18 +1607,12 @@ mod tests {
         assert_eq!(prov2, prov1, "same cached trace, same provenance");
     }
 
-    // Fail-loud issues from a rebuild (e.g. "configured scenario failed; fell
-    // back to the offline default") must surface to the caller ON the build —
-    // previously `with_eval` dropped `outcome.issues` on the floor, so a
-    // configured-source fallback was completely silent (2026-07-19 review B3).
-    // A cache hit hands back no issues, so the backend notifies once per
-    // rebuild, not once per hover.
+    // A missing source warns once per build, even if both views request it.
     #[test]
     fn with_eval_surfaces_build_issues_once() {
         let store = ProjectStore::new();
         assert!(store.discover_and_load(&mini_dir()).unwrap());
-        // A configured scenario path that does not exist: evaluate() fails loud
-        // on it and falls back to the offline default, carrying one issue line.
+        // Neither a missing scenario nor an invalid tick supplies a value.
         let cfg = EvalConfig {
             enabled: true,
             scenario: Some(PathBuf::from("no/such/scenario.toml")),
@@ -1514,9 +1620,8 @@ mod tests {
         };
         let build = |lp: &LoadedProject| crate::eval::engine::evaluate(lp, &cfg);
 
-        // First request: the build's fallback issue is handed to the callback.
         let issues1 = store.with_eval(&cfg, build, |_e, issues| issues.to_vec());
-        assert_eq!(issues1.len(), 1, "fallback issue surfaced: {issues1:?}");
+        assert_eq!(issues1.len(), 1, "source issue surfaced: {issues1:?}");
         assert!(
             issues1[0].contains("scenario"),
             "issue names the failed source: {issues1:?}"
@@ -1530,53 +1635,47 @@ mod tests {
         );
     }
 
-    // E3: a configuration change bumps the `EvalKey` (it hashes the resolved
-    // `EvalConfig`), forcing exactly one rebuild on the next request.
     #[test]
-    fn config_change_forces_rebuild() {
+    fn display_changes_reuse_the_run_and_source_changes_rebuild_it() {
         let store = ProjectStore::new();
         assert!(store.discover_and_load(&mini_dir()).unwrap());
         let builds = AtomicUsize::new(0);
+        let request = |cfg: &EvalConfig| {
+            store.with_eval(
+                cfg,
+                |lp| {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    crate::eval::evaluate(lp, cfg)
+                },
+                |trace, issues| {
+                    assert!(trace.is_some());
+                    issues.to_vec()
+                },
+            )
+        };
 
-        let cfg_a = EvalConfig::default();
-        store.with_eval(
-            &cfg_a,
-            |lp| {
-                builds.fetch_add(1, Ordering::SeqCst);
-                crate::eval::engine::evaluate(lp, &cfg_a)
-            },
-            |e, _issues| assert!(e.is_some()),
-        );
-        assert_eq!(builds.load(Ordering::SeqCst), 1);
-
-        // A different config (inlay_values toggled) has a different hash → miss.
-        let cfg_b = EvalConfig {
-            inlay_values: true,
+        let mut cfg = EvalConfig {
+            enabled: true,
             ..EvalConfig::default()
         };
-        store.with_eval(
-            &cfg_b,
-            |lp| {
-                builds.fetch_add(1, Ordering::SeqCst);
-                crate::eval::engine::evaluate(lp, &cfg_b)
-            },
-            |e, _issues| assert!(e.is_some()),
-        );
-        assert_eq!(
-            builds.load(Ordering::SeqCst),
-            2,
-            "a config change forces a rebuild"
-        );
+        assert!(request(&cfg).is_empty());
+        cfg.inlay_values = true;
+        cfg.tick = TickPolicy::Index(0);
+        assert!(request(&cfg).is_empty());
+        cfg.tick = TickPolicy::Index(20);
+        assert!(request(&cfg)[0].contains("Tick 20"));
+        assert!(request(&cfg).is_empty());
+        cfg.tick = TickPolicy::Last;
+        assert!(request(&cfg).is_empty());
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
 
-        // Reverting to the first config rebuilds again (the cache holds cfg_b's key).
-        store.with_eval(
-            &cfg_a,
-            |lp| {
-                builds.fetch_add(1, Ordering::SeqCst);
-                crate::eval::engine::evaluate(lp, &cfg_a)
-            },
-            |e, _issues| assert!(e.is_some()),
-        );
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("run.csv");
+        cfg.log = Some(log.clone());
+        assert!(request(&cfg)[0].contains("log"));
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+        std::fs::write(log, "time,Root.Demo.Speed\n0,10\n0.01,20\n").unwrap();
+        assert!(request(&cfg).is_empty());
         assert_eq!(builds.load(Ordering::SeqCst), 3);
     }
 
