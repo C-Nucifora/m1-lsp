@@ -398,7 +398,7 @@ impl Backend {
                             .is_some_and(|dir| anchor.as_ref().unwrap_or(root).starts_with(dir))
                             || self.store.is_watched(&path)
                     }
-                    Some(m1_workspace::PROJECT_FILE) => {
+                    Some(name) if name.eq_ignore_ascii_case(m1_workspace::PROJECT_FILE) => {
                         path.parent() == Some(root.as_path())
                             || (path.starts_with(root) && change.typ != FileChangeType::CHANGED)
                             || (!self.store.project_loaded()
@@ -416,10 +416,11 @@ impl Backend {
                 .to_file_path()
                 .map(|p| {
                     self.store.is_watched(&p)
-                        || matches!(
-                            p.extension().and_then(|x| x.to_str()),
-                            Some("m1prj") | Some("m1cfg") | Some("m1dbc")
-                        )
+                        || p.extension().is_some_and(|ext| {
+                            ["m1prj", "m1cfg", "m1dbc"]
+                                .iter()
+                                .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+                        })
                 })
                 .unwrap_or(false)
         });
@@ -443,9 +444,11 @@ impl Backend {
                 .to_file_path()
                 .ok()
                 .map(|p| {
-                    p.extension().and_then(|x| x.to_str()) == Some("m1scr")
-                        || p.file_name().and_then(|x| x.to_str())
-                            == Some(m1_workspace::PROJECT_FILE)
+                    p.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case(m1_workspace::SCRIPT_EXT))
+                        || p.file_name().is_some_and(|name| {
+                            name.eq_ignore_ascii_case(m1_workspace::PROJECT_FILE)
+                        })
                 })
                 .unwrap_or(false)
         });

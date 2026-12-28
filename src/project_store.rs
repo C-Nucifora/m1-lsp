@@ -23,7 +23,7 @@ pub struct LoadedProject {
     pub m1cfg_path: Option<PathBuf>,
     /// `.m1dbc` files merged into the project (watched for reload).
     pub dbc_paths: Vec<PathBuf>,
-    /// Every `*.m1scr` under the root, found once at load (see `walk_scripts`).
+    /// Every `*.m1scr` under the root, found once at load (see `project_files`).
     pub script_files: Vec<PathBuf>,
     /// Backing-file basename → Function/Method symbol path, computed once at
     /// load (#343). `script_symbol` used to scan the whole symbol table —
@@ -137,23 +137,94 @@ pub(crate) fn contained_join(root: &Path, filename: &str) -> Option<PathBuf> {
     Some(root.join(rel))
 }
 
-/// Every `*.m1scr` file under `root`, recursively (sorted). Taken from the
-/// filesystem rather than the symbol table's `Filename` attributes, because a
-/// real `.m1prj` typically omits `Filename=` (scripts are matched to components
-/// by the path-encoding convention) — so the symbol-based list would be empty.
-/// Computed once at load and cached in [`LoadedProject::script_files`] for the
-/// workspace-wide features (cross-file references, rename). Discovery goes
-/// through the shared hardened walk ([`m1_workspace::find_scripts`]:
-/// symlink-skip, depth cap — the m1-workspace#7 guarantees — #256).
-fn walk_scripts(root: &Path) -> Vec<PathBuf> {
-    m1_workspace::find_scripts(root)
-        .into_iter()
-        .filter(|file| belongs_to_project(root, file))
-        .collect()
+/// The pinned workspace walk only accepts lowercase extensions. Keep its
+/// symlink and depth rules while collecting both kinds of source in one pass.
+/// Replace this adapter when the shared project-aware walk is released.
+fn project_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    const MAX_WALK_DEPTH: usize = 64; // m1-workspace v0.14.1
+    let mut scripts = Vec::new();
+    let mut dbcs = Vec::new();
+    let root = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    };
+    let mut pending = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let entries: Vec<_> = entries.flatten().collect();
+        if depth > 0 && entries.iter().any(is_project_marker) {
+            continue;
+        }
+        for entry in entries {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                if depth < MAX_WALK_DEPTH && !entry.file_name().eq_ignore_ascii_case(".git") {
+                    pending.push((path, depth + 1));
+                }
+            } else if kind.is_file()
+                && let Some(ext) = path.extension()
+            {
+                if ext.eq_ignore_ascii_case(m1_workspace::SCRIPT_EXT) {
+                    scripts.push(path);
+                } else if ext.eq_ignore_ascii_case(m1_workspace::DBC_EXT) {
+                    dbcs.push(path);
+                }
+            }
+        }
+    }
+    scripts.sort();
+    dbcs.sort();
+    (scripts, dbcs)
+}
+
+fn is_project_marker(entry: &std::fs::DirEntry) -> bool {
+    entry
+        .file_name()
+        .eq_ignore_ascii_case(m1_workspace::PROJECT_FILE)
+        && entry.file_type().is_ok_and(|kind| kind.is_file())
+}
+
+/// Match the upcoming workspace finder. Prefer the canonical spelling in
+/// the nearest directory and retain the actual filename for editor URIs.
+fn project_descriptor(start: &Path) -> Option<PathBuf> {
+    let start = absolute_dir(start)?;
+    for dir in start.ancestors() {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        let mut candidate = None;
+        for entry in entries {
+            let entry = entry.ok()?;
+            if is_project_marker(&entry) {
+                let path = entry.path();
+                if entry.file_name() == m1_workspace::PROJECT_FILE {
+                    return Some(path);
+                }
+                if candidate.as_ref().is_none_or(|best| &path < best) {
+                    candidate = Some(path);
+                }
+            }
+        }
+        if candidate.is_some() {
+            return candidate;
+        }
+    }
+    None
 }
 
 /// A nested project owns its discovered scripts and databases independently.
 pub(crate) fn belongs_to_project(root: &Path, file: &Path) -> bool {
+    if !file.starts_with(root) {
+        return false;
+    }
     let Some(parent) = file.parent() else {
         return false;
     };
@@ -164,10 +235,8 @@ pub(crate) fn belongs_to_project(root: &Path, file: &Path) -> bool {
         if dir
             .file_name()
             .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
-            || dir
-                .join(m1_workspace::PROJECT_FILE)
-                .symlink_metadata()
-                .is_ok_and(|metadata| metadata.file_type().is_file())
+            || std::fs::read_dir(dir)
+                .is_ok_and(|entries| entries.flatten().any(|entry| is_project_marker(&entry)))
         {
             return false;
         }
@@ -175,26 +244,23 @@ pub(crate) fn belongs_to_project(root: &Path, file: &Path) -> bool {
     false
 }
 
-fn project_dbc_files(root: &Path) -> Vec<PathBuf> {
-    m1_workspace::find_dbc_files(root)
-        .into_iter()
-        .filter(|file| belongs_to_project(root, file))
-        .collect()
+fn absolute_dir(root: &Path) -> Option<PathBuf> {
+    let root = std::env::current_dir().ok()?.join(root);
+    if root
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        root.canonicalize().ok()
+    } else {
+        Some(root)
+    }
 }
 
 /// Match the project checker until m1-workspace releases scoped calibration
 /// discovery. A shared ancestor can supply a calibration, but another
 /// project's directory owns its own settings.
 fn project_config(root: &Path) -> Option<PathBuf> {
-    let root = std::env::current_dir().ok()?.join(root);
-    let root = if root
-        .components()
-        .any(|c| c == std::path::Component::ParentDir)
-    {
-        root.canonicalize().ok()?
-    } else {
-        root
-    };
+    let root = absolute_dir(root)?;
     for dir in root.ancestors() {
         let mut configs = Vec::new();
         for entry in std::fs::read_dir(dir).ok()? {
@@ -469,7 +535,7 @@ impl ProjectStore {
                 // Copy only the file metadata when a reader retains a snapshot.
                 // The immutable model may contain valid unsaved project edits.
                 let project = Arc::make_mut(project);
-                project.script_files = walk_scripts(&project.root);
+                project.script_files = project_files(&project.root).0;
                 self.bump_generation();
             }
         }
@@ -921,7 +987,7 @@ impl ProjectStore {
     /// `Ok(true)` if a project was loaded, `Ok(false)` if none was found, and
     /// `Err(msg)` if a found project failed to load (store is left empty).
     pub fn discover_and_load(&self, start_dir: &Path) -> Result<bool, String> {
-        let Some(m1prj_path) = m1_workspace::find_project_file(start_dir) else {
+        let Some(m1prj_path) = project_descriptor(start_dir) else {
             self.replace_project(None);
             self.invalidate_call_graph();
             self.invalidate_analysis();
@@ -963,8 +1029,7 @@ impl ProjectStore {
     ) -> Result<bool, String> {
         let root = m1prj_path.parent().unwrap_or(Path::new(".")).to_path_buf();
         let m1cfg_path = project_config(&root);
-        let dbc_paths = project_dbc_files(&root);
-        let script_files = walk_scripts(&root);
+        let (script_files, dbc_paths) = project_files(&root);
         let (inferred_from, scripts) = scripts_from_disk(&script_files);
         let project = build_model(
             &m1prj_path,
@@ -1055,8 +1120,9 @@ mod tests {
                 absolute.clone(),
                 absolute.join("relative"),
             ] {
-                assert_eq!(walk_scripts(&root).len(), 2, "root={root:?}");
-                assert_eq!(project_dbc_files(&root).len(), 1, "root={root:?}");
+                let (scripts, dbcs) = project_files(&root);
+                assert_eq!(scripts.len(), 2, "root={root:?}");
+                assert_eq!(dbcs.len(), 1, "root={root:?}");
             }
             return;
         }
@@ -1092,6 +1158,35 @@ mod tests {
             String::from_utf8_lossy(&result.stderr)
         );
         assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn mixed_case_discovery_ignores_other_projects_and_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for name in ["scripts", "archive", ".git"] {
+            let dir = root.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("DEMO.UPDATE.M1SCR"), "local x = 1;").unwrap();
+            std::fs::write(dir.join("Bus.M1Dbc"), DBC).unwrap();
+        }
+        std::fs::write(root.join("archive/PROJECT.M1PRJ"), M1PRJ).unwrap();
+        write_project(root);
+        let store = ProjectStore::new();
+        store
+            .discover_and_load(&root.join("archive/Scripts"))
+            .unwrap();
+        assert_eq!(
+            store.snapshot().unwrap().m1prj_path,
+            root.join("archive/PROJECT.M1PRJ")
+        );
+        let (scripts, dbcs) = project_files(root);
+        assert_eq!(scripts, [root.join("scripts/DEMO.UPDATE.M1SCR")]);
+        assert_eq!(dbcs, [root.join("scripts/Bus.M1Dbc")]);
+        assert!(!belongs_to_project(
+            root,
+            &root.join("archive/DEMO.UPDATE.M1SCR")
+        ));
     }
 
     #[test]
