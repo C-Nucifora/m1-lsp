@@ -1,12 +1,13 @@
 //! Read the optional execution trace from a local evaluator, or expose
 //! channel playback from the library already linked into m1-lsp.
+use crate::eval::engine::{read_scenario, simulation_models};
 use crate::eval::{EvalConfig, evaluate};
 use crate::line_index::LineIndex;
 use crate::project_store::LoadedProject;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
 use tower_lsp::jsonrpc::{Error, Result};
@@ -213,9 +214,48 @@ impl Data {
     }
 }
 
+struct DebugBinary {
+    path: PathBuf,
+    has_capabilities: bool,
+}
+
+impl DebugBinary {
+    /// Older debug builds parse new scenario fields without applying them.
+    /// Probe only for scenarios that actually request virtual hardware.
+    fn supports_simulation(&self, models: &[String]) -> bool {
+        #[derive(Deserialize)]
+        struct Capabilities {
+            version: u32,
+            features: BTreeSet<String>,
+        }
+        if !self.has_capabilities {
+            return false;
+        }
+        let Ok(output) = Command::new(&self.path)
+            .arg("--capabilities")
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        let Ok(report) = serde_json::from_slice::<Capabilities>(&output.stdout) else {
+            return false;
+        };
+        output.status.success()
+            && report.version == 1
+            && ["debug_trace", "strict_inputs", "aligned_trace"]
+                .iter()
+                .all(|feature| report.features.contains(*feature))
+            && report.features.iter().any(|f| f.starts_with("simulation."))
+            && models
+                .iter()
+                .all(|model| report.features.contains(&format!("simulation.{model}")))
+    }
+}
+
 /// Executable selection belongs to the operator's environment. Neither
 /// workspace config nor an incoming LSP request can select a program to run.
-fn debug_binary() -> Option<PathBuf> {
+fn debug_binary() -> Option<DebugBinary> {
     let name = if cfg!(windows) {
         "m1-eval.exe"
     } else {
@@ -237,18 +277,31 @@ fn debug_binary() -> Option<PathBuf> {
         .ok()?;
     let help = String::from_utf8_lossy(&probe.stdout);
     (probe.status.success() && help.contains("--debug-trace") && help.contains("--strict-inputs"))
-        .then_some(bin)
+        .then_some(DebugBinary {
+            path: bin,
+            has_capabilities: help.contains("--capabilities"),
+        })
 }
 
-fn run_cli(bin: &Path, project: &LoadedProject, key: &CacheKey) -> Result<Data> {
-    let mut cmd = Command::new(bin);
+fn run_cli(bin: &DebugBinary, project: &LoadedProject, key: &CacheKey) -> Result<Data> {
+    if !key.log {
+        let text = read_scenario(&key.input).map_err(Error::invalid_params)?;
+        if let Some(models) = simulation_models(&key.input, &text).map_err(Error::invalid_params)?
+            && !bin.supports_simulation(&models)
+        {
+            return Err(Error::invalid_params(
+                "This m1-eval cannot confirm support for every requested [simulation] model. Check --capabilities, set M1_EVAL_PATH and restart the server.",
+            ));
+        }
+    }
+    let mut cmd = Command::new(&bin.path);
     cmd.stdin(Stdio::null())
         .arg("--project")
         .arg(&project.m1prj_path)
         .arg(if key.log { "--log" } else { "--scenario" })
         .arg(&key.input)
         .args(["--debug-trace", "--strict-inputs"]);
-    if let Some(path) = &key.config {
+    if let Some(path) = key.config.as_ref().or(project.m1cfg_path.as_ref()) {
         cmd.arg("--config").arg(path);
     }
     for (name, value) in &key.spec.overrides {

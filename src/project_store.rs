@@ -162,9 +162,12 @@ pub(crate) fn belongs_to_project(root: &Path, file: &Path) -> bool {
             return true;
         }
         if dir
-            .join(m1_workspace::PROJECT_FILE)
-            .symlink_metadata()
-            .is_ok_and(|metadata| metadata.file_type().is_file())
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+            || dir
+                .join(m1_workspace::PROJECT_FILE)
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.file_type().is_file())
         {
             return false;
         }
@@ -177,6 +180,50 @@ fn project_dbc_files(root: &Path) -> Vec<PathBuf> {
         .into_iter()
         .filter(|file| belongs_to_project(root, file))
         .collect()
+}
+
+/// Match the project checker until m1-workspace releases scoped calibration
+/// discovery. A shared ancestor can supply a calibration, but another
+/// project's directory owns its own settings.
+fn project_config(root: &Path) -> Option<PathBuf> {
+    let root = std::env::current_dir().ok()?.join(root);
+    let root = if root
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        root.canonicalize().ok()?
+    } else {
+        root
+    };
+    for dir in root.ancestors() {
+        let mut configs = Vec::new();
+        for entry in std::fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let path = entry.path();
+            let marker = name.eq_ignore_ascii_case(m1_workspace::PROJECT_FILE);
+            let is_cfg = path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(m1_workspace::CONFIG_EXT));
+            if !(marker || is_cfg) || !entry.file_type().ok()?.is_file() {
+                continue;
+            }
+            if marker && dir != root {
+                return None;
+            }
+            if is_cfg {
+                configs.push((
+                    name != "parameters.m1cfg",
+                    !name.eq_ignore_ascii_case("parameters.m1cfg"),
+                    path,
+                ));
+            }
+        }
+        if let Some((_, _, path)) = configs.into_iter().min() {
+            return Some(path);
+        }
+    }
+    None
 }
 
 /// Basename → symbol-path index for the Function/Method symbols that back
@@ -915,7 +962,7 @@ impl ProjectStore {
         edited_xml: Option<Arc<str>>,
     ) -> Result<bool, String> {
         let root = m1prj_path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let m1cfg_path = m1_workspace::find_config_file(&root);
+        let m1cfg_path = project_config(&root);
         let dbc_paths = project_dbc_files(&root);
         let script_files = walk_scripts(&root);
         let (inferred_from, scripts) = scripts_from_disk(&script_files);

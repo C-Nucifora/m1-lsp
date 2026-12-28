@@ -148,6 +148,14 @@ For source breakpoints, input overrides and calculations, install an
 `m1-eval` build supporting `--debug-trace` next to the server or on
 `PATH`. The server checks `M1_EVAL_PATH` first. Otherwise, the embedded
 evaluator still supports channel playback, conditions and comparisons.
+Runs use the project's calibration unless you supply a different `config`.
+The debugger checks `m1-eval --capabilities` for each model requested by
+`[simulation]`. If support is missing, it stops before running the scenario.
+Hover and inlay hints use the embedded evaluator and hide values for these
+scenarios. The embedded evaluator also skips runs if it would cross into a
+nested project or follow linked sources. Use the debugger with a recent
+`m1-eval` for projects that contain other revisions.
+
 The debugger uses saved files. Close the session with `{"project":"file:///example/Project.m1prj","close":true}`
 to discard cached runs. Traces can contain private project values and
 script excerpts. Keep protocol logs private.
