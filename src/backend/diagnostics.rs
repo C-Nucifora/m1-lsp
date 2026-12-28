@@ -122,10 +122,13 @@ impl Backend {
     pub(super) async fn diagnostics_for(&self, uri: &Url) -> DiagnosticSnapshot {
         let state = self.state.lock().await;
         let environment = state.environment;
-        let doc = self.doc_context(uri);
+        // Keep the revision when clearing a report after a nested marker is
+        // created. Never fall back to the child's on-disk text for analysis.
+        let doc = self.open_document(uri);
         let version = doc.as_ref().map(|d| d.version);
         let revision = doc.as_ref().map(|d| d.revision);
         let source = match doc {
+            _ if !self.owns_document(uri) => None,
             Some(doc) => Some((doc.text, doc.line_index, Some(doc.cst))),
             None => uri.to_file_path().ok().and_then(|path| {
                 let text = crate::disk_read::read_disk(&path)?;
@@ -381,7 +384,12 @@ impl Backend {
                 .filter_map(|path| Url::from_file_path(path).ok())
                 .collect()
         });
-        current.extend(self.docs.iter().map(|d| d.key().clone()));
+        current.extend(
+            self.docs
+                .iter()
+                .filter(|d| self.owns_document(d.key()))
+                .map(|d| d.key().clone()),
+        );
         let mut uris = current.clone();
         uris.extend(params.previous_result_ids.iter().map(|p| p.uri.clone()));
         drop(state);

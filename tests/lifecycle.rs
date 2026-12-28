@@ -640,3 +640,110 @@ fn rename_rejects_closed_or_reopened_source_while_progress_is_pending() {
         }
     }
 }
+
+#[test]
+fn projectless_servers_ignore_broadcast_reloads_and_parent_servers_ignore_child_scripts() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let child = root.join("nested");
+    std::fs::create_dir(&child).unwrap();
+    let uri = |path: &std::path::Path| tower_lsp::lsp_types::Url::from_file_path(path).unwrap();
+    let mut client = Client::new(json!({"textDocument":{"diagnostic":{}}}));
+    let script = "Signal = 1;\n";
+    let xml = r#"<Project><Component Classname="BuiltIn.Channel" Name="Root.Signal"><Props Type="f32"/></Component></Project>"#;
+    std::fs::write(child.join("Project.m1prj"), xml).unwrap();
+    std::fs::write(child.join("Child.m1scr"), script).unwrap();
+    let own = uri(&root.join("Main.m1scr"));
+    let nested = uri(&child.join("Child.m1scr"));
+    client.open(own.as_str(), script);
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes":[{"uri":uri(&child.join("Project.m1prj")),"type":2}]}),
+    );
+    assert!(client.request("workspace/symbol", json!({"query":""}))["result"].is_null());
+
+    std::fs::write(root.join("Project.m1prj"), xml).unwrap();
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes":[{"uri":uri(&root.join("Project.m1prj")),"type":1}]}),
+    );
+    client.open(nested.as_str(), "if (\nSignal = 1;\n");
+    for method in [
+        "definition",
+        "references",
+        "hover",
+        "codeLens",
+        "completion",
+    ] {
+        let result = client.request(
+            &format!("textDocument/{method}"),
+            json!({
+                "textDocument":{"uri":nested},"position":{"line":1,"character":2},
+                "context":{"includeDeclaration":true,"triggerKind":1}
+            }),
+        );
+        assert!(
+            result.get("error").is_none() && result["result"].is_null(),
+            "{method}: {result}"
+        );
+    }
+    let report = client.request(
+        "textDocument/diagnostic",
+        json!({"textDocument":{"uri":nested}}),
+    );
+    assert_eq!(report["result"]["items"], json!([]));
+    let definition = client.request(
+        "textDocument/definition",
+        json!({"textDocument":{"uri":own},"position":{"line":0,"character":2}}),
+    );
+    assert_eq!(
+        definition["result"]["uri"],
+        json!(uri(&root.join("Project.m1prj")))
+    );
+}
+
+#[test]
+fn callers_get_fresh_inferred_return_types_after_save_or_watcher_events() {
+    let tmp = tempfile::tempdir().unwrap();
+    let xml = r#"<Project>
+        <Component Classname="BuiltIn.GroupCompound" Name="Root.Demo"/>
+        <Component Classname="BuiltIn.Channel" Name="Root.Demo.Count"><Props Type="u32"/></Component>
+        <Component Classname="BuiltIn.FuncUser" Name="Root.Demo.Compute"/>
+        <Component Classname="BuiltIn.FuncUser" Name="Root.Demo.Caller"/>
+    </Project>"#;
+    let path = tmp.path().join("Project.m1prj");
+    let compute = tmp.path().join("Demo.Compute.m1scr");
+    let caller = tmp.path().join("Demo.Caller.m1scr");
+    let uri = |p: &std::path::Path| tower_lsp::lsp_types::Url::from_file_path(p).unwrap();
+    let text = "local r = Demo.Compute();\nDemo.Count = r;\n";
+    std::fs::write(&path, xml.replace("Count", "Unedited")).unwrap();
+    std::fs::write(&compute, "Out = 1;\n").unwrap();
+    std::fs::write(&caller, text).unwrap();
+    let mut client = Client::new(json!({"textDocument":{"diagnostic":{}}}));
+    client.open(uri(&caller).as_str(), text);
+    client.open(uri(&path).as_str(), xml);
+    let mismatch = |client: &mut Client| {
+        let report = client.request(
+            "textDocument/diagnostic",
+            json!({"textDocument":{"uri":uri(&caller)}}),
+        );
+        report["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "T030")
+    };
+    assert!(!mismatch(&mut client));
+    std::fs::write(&compute, "Out = 1.5;\n").unwrap();
+    client.notify(
+        "textDocument/didSave",
+        json!({"textDocument":{"uri":uri(&compute)}}),
+    );
+    assert!(mismatch(&mut client));
+    std::fs::write(&compute, "Out = 1;\n").unwrap();
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes":[{"uri":uri(&compute),"type":2}]}),
+    );
+    assert!(!mismatch(&mut client));
+}

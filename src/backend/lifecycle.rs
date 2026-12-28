@@ -323,8 +323,11 @@ impl Backend {
         }
     }
 
-    pub(super) async fn did_save_impl(&self, _params: DidSaveTextDocumentParams) {
+    pub(super) async fn did_save_impl(&self, params: DidSaveTextDocumentParams) {
         let mut state = self.state.lock().await;
+        if !self.owns_document(&params.text_document.uri) {
+            return;
+        }
         self.store.invalidate_call_graph();
         state.environment += 1;
         drop(state);
@@ -371,8 +374,42 @@ impl Backend {
         }
     }
 
-    pub(super) async fn did_change_watched_files_impl(&self, params: DidChangeWatchedFilesParams) {
+    pub(super) async fn did_change_watched_files_impl(
+        &self,
+        mut params: DidChangeWatchedFilesParams,
+    ) {
         let mut state = self.state.lock().await;
+        let anchor = self.config_root.read().unwrap().clone();
+        // Some clients broadcast watcher events to every server. Only a
+        // direct ancestor can provide configuration. Descendant project
+        // markers change ownership even on creation and removal.
+        let root = self
+            .store
+            .with_project(|p| p.map(|lp| lp.root.clone()))
+            .or_else(|| anchor.clone());
+        if let Some(root) = &root {
+            params.changes.retain(|change| {
+                let Ok(path) = change.uri.to_file_path() else {
+                    return false;
+                };
+                match path.file_name().and_then(|name| name.to_str()) {
+                    Some("m1-tools.toml" | ".m1lint.toml" | ".m1fmt.toml" | "parameters.m1cfg") => {
+                        path.parent()
+                            .is_some_and(|dir| anchor.as_ref().unwrap_or(root).starts_with(dir))
+                            || self.store.is_watched(&path)
+                    }
+                    Some(m1_workspace::PROJECT_FILE) => {
+                        path.starts_with(root)
+                            || (!self.store.project_loaded()
+                                && path.parent().is_some_and(|dir| root.starts_with(dir)))
+                    }
+                    _ => crate::project_store::belongs_to_project(root, &path),
+                }
+            });
+        }
+        if params.changes.is_empty() {
+            return;
+        }
         let touches_project = params.changes.iter().any(|c| {
             c.uri
                 .to_file_path()
@@ -385,25 +422,18 @@ impl Backend {
                 })
                 .unwrap_or(false)
         });
-        // An `m1-tools.toml` (or legacy `.m1lint.toml`) change re-resolves the
-        // unified config from the file's directory.
-        let config_change = params.changes.iter().find_map(|c| {
-            let p = c.uri.to_file_path().ok()?;
-            let name = p.file_name().and_then(|n| n.to_str())?;
-            matches!(name, ".m1lint.toml" | ".m1fmt.toml" | "m1-tools.toml").then_some(p)
+        // Always re-resolve from the original anchor. A watcher in a
+        // parent or unrelated workspace cannot choose our configuration.
+        let config_change = params.changes.iter().any(|c| {
+            c.uri.to_file_path().is_ok_and(|p| {
+                matches!(
+                    p.file_name().and_then(|n| n.to_str()),
+                    Some(".m1lint.toml" | ".m1fmt.toml" | "m1-tools.toml")
+                )
+            })
         });
-        if let Some(p) = &config_change {
-            // Re-resolve from this client's original anchor, so an ancestor
-            // event cannot replace a nearer project's configuration.
-            let root = self
-                .config_root
-                .read()
-                .unwrap()
-                .clone()
-                .or_else(|| p.parent().map(std::path::Path::to_path_buf));
-            if let Some(root) = root {
-                self.apply_config(&root);
-            }
+        if config_change {
+            self.reapply_config();
         }
         // Script events and nested project markers change script membership.
         // Refresh independently of XML parsing, which may fail for an open buffer.
@@ -433,7 +463,7 @@ impl Backend {
             self.diag_prev.retain(|u, _| !gone(u));
             self.semtok_prev.retain(|u, _| !gone(u));
         }
-        if !touches_project && config_change.is_none() && !scripts_changed {
+        if !touches_project && !config_change && !scripts_changed {
             return;
         }
         // Reload the project from the known .m1prj path if any, else rediscover.
@@ -449,13 +479,9 @@ impl Backend {
                     open.unwrap_or_else(|| self.store.load_from(&path))
                 }
                 None => {
-                    // A new project appeared; rediscover from the first changed file's directory.
-                    let dir = params
-                        .changes
-                        .first()
-                        .and_then(|c| c.uri.to_file_path().ok())
-                        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-                    match dir {
+                    // A project may have appeared above this server's own
+                    // root. A notification from another project never owns it.
+                    match anchor {
                         Some(d) => self.store.discover_and_load(&d),
                         None => Ok(false),
                     }

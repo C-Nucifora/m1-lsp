@@ -14,6 +14,10 @@ use tower_lsp::lsp_types::{Location, Position, Range, Url};
 #[derive(Clone)]
 pub struct LoadedProject {
     pub project: Arc<Project>,
+    // Preserve the most recent valid editor XML while re-inferring script
+    // return types. Unedited projects can use their on-disk XML.
+    edited_xml: Option<Arc<str>>,
+    inferred_from: u64,
     pub root: PathBuf,
     pub m1prj_path: PathBuf,
     pub m1cfg_path: Option<PathBuf>,
@@ -197,15 +201,40 @@ fn script_symbol_index(project: &Project) -> std::collections::HashMap<String, S
 /// `Project::function_symbol_for_script` matches on the basename — this mirrors
 /// the CLI's `gather_project_scripts`. Tolerant decode (UTF-8 → Windows-1252) so
 /// a `°`-bearing MoTeC script is included; an unreadable file is skipped.
-fn scripts_from_disk(script_files: &[PathBuf]) -> Vec<(String, String)> {
-    script_files
+fn scripts_from_disk(script_files: &[PathBuf]) -> (u64, Vec<(String, String)>) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let sources = script_files
         .iter()
-        .filter_map(|p| {
-            let name = p.file_name()?.to_str()?.to_string();
-            let src = crate::disk_read::read_disk(p)?;
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?.to_string();
+            let src = crate::disk_read::read_disk(path)?;
+            path.hash(&mut hasher);
+            src.hash(&mut hasher);
             Some((name, src))
         })
-        .collect()
+        .collect();
+    (hasher.finish(), sources)
+}
+
+/// Inference only fills missing return slots. Always start from declared
+/// information so a changed or removed callee can also lose an inferred type.
+fn build_model(
+    path: &Path,
+    edited_xml: Option<&str>,
+    cfg: &Option<PathBuf>,
+    dbcs: &[PathBuf],
+    parsed: &[m1_typecheck::parsed::ParsedScript],
+) -> Result<Project, String> {
+    let project = match edited_xml {
+        Some(text) => Project::from_xml_with_module_dirs(text, &[]),
+        None => Project::load(path),
+    }
+    .map_err(|e| e.to_string())?;
+    let mut project = augment(project, path.parent().unwrap_or(Path::new(".")), cfg, dbcs)?;
+    project.infer_return_types(parsed);
+    project.infer_channel_writes(parsed);
+    Ok(project)
 }
 
 /// Apply the disk-sourced `.m1cfg`/`.m1dbc` augmentation to a freshly-parsed
@@ -339,6 +368,7 @@ pub struct ProjectStore {
 
 /// The cached cross-script analysis; see [`ProjectStore::analysis`].
 struct ProjectAnalysis {
+    loaded: Arc<LoadedProject>,
     generation: u64,
     epoch: u64,
     /// Combined hash of every project script's path + on-disk content.
@@ -630,7 +660,6 @@ impl ProjectStore {
     /// parse + taint solve once — the losers wait, then read the freshly built
     /// cache. The expensive work itself runs with no RwLock held, as before.
     fn ensure_analysis(&self) {
-        use std::hash::{Hash, Hasher};
         if self.analysis.read().unwrap().is_some() {
             return;
         }
@@ -643,27 +672,34 @@ impl ProjectStore {
             return;
         };
         let epoch = self.analysis_epoch.load(Ordering::Acquire);
-        let script_files = &project.script_files;
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        let mut scripts: Vec<(String, String)> = Vec::with_capacity(script_files.len());
-        for path in script_files {
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Some(src) = crate::disk_read::read_disk(path) else {
-                continue;
-            };
-            path.hash(&mut hasher);
-            src.hash(&mut hasher);
-            scripts.push((name.to_string(), src));
-        }
-        let content_hash = hasher.finish();
-
-        // Reparse once and re-solve the cross-script taint graph (both
-        // expensive, both run here with no RwLock held).
+        let (content_hash, scripts) = scripts_from_disk(&project.script_files);
+        // Share the parse used by the cross-script solver. The normal warm
+        // path needs neither an XML reload nor a second pass over the scripts.
         let parsed = m1_typecheck::parsed::parse_all(&scripts);
-        let taints = m1_typecheck::cross_script::solve(&project.project, &parsed);
+        let loaded = if project.inferred_from == content_hash {
+            project
+        } else {
+            let Ok(model) = build_model(
+                &project.m1prj_path,
+                project.edited_xml.as_deref(),
+                &project.m1cfg_path,
+                &project.dbc_paths,
+                &parsed,
+            ) else {
+                // A project reload may be in flight. Do not mark stale
+                // inference as current if an auxiliary file is unreadable.
+                return;
+            };
+            Arc::new(LoadedProject {
+                script_symbols: script_symbol_index(&model),
+                project: Arc::new(model),
+                inferred_from: content_hash,
+                ..(*project).clone()
+            })
+        };
+        let taints = m1_typecheck::cross_script::solve(&loaded.project, &parsed);
         self.install_analysis(Arc::new(ProjectAnalysis {
+            loaded,
             generation,
             epoch,
             content_hash,
@@ -675,12 +711,13 @@ impl ProjectStore {
 
     fn install_analysis(&self, candidate: Arc<ProjectAnalysis>) {
         // Hold both guards so a reload cannot pass validation before installation.
-        let current = self.inner.read().unwrap();
+        let mut current = self.inner.write().unwrap();
         let mut analysis = self.analysis.write().unwrap();
-        if current.is_some()
+        if let Some(project) = current.as_mut()
             && self.generation.load(Ordering::Acquire) == candidate.generation
             && self.analysis_epoch.load(Ordering::Acquire) == candidate.epoch
         {
+            *project = candidate.loaded.clone();
             *analysis = Some(candidate);
         }
     }
@@ -848,49 +885,13 @@ impl ProjectStore {
 
     /// Load a specific `Project.m1prj` (used by discovery and the `project_file` option).
     pub fn load_from(&self, m1prj_path: &Path) -> Result<bool, String> {
-        let root = m1prj_path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let m1cfg_path = m1_workspace::find_config_file(&root);
-        let dbc_paths = project_dbc_files(&root);
-        // Build the full project first; if .m1prj or .m1cfg fails, clear the
-        // store so we don't keep serving a stale/partial project. A bad .m1dbc
-        // is non-fatal (skipped in `augment`) — one malformed CAN file must not
-        // blank the whole model.
-        let build = || -> Result<Project, String> {
-            let project = Project::load(m1prj_path).map_err(|e| e.to_string())?;
-            augment(project, &root, &m1cfg_path, &dbc_paths)
-        };
-        match build() {
-            Ok(mut project) => {
-                let script_files = walk_scripts(&root);
-                // Infer user-function/method return types from the whole project's
-                // scripts once at load — parity with the CLI, which runs
-                // `infer_return_types` before checking callers so their call sites
-                // resolve to a concrete type instead of staying Unknown (#110).
-                // Done at load (not per keystroke) since it reads disk; refreshed
-                // by a reload when the project model changes.
-                let scripts = scripts_from_disk(&script_files);
-                project.infer_return_types(&m1_typecheck::parsed::parse_all(&scripts));
-                let script_symbols = script_symbol_index(&project);
-                self.replace_project(Some(LoadedProject {
-                    project: Arc::new(project),
-                    root,
-                    m1prj_path: m1prj_path.to_path_buf(),
-                    m1cfg_path,
-                    dbc_paths,
-                    script_files,
-                    script_symbols,
-                }));
-                self.invalidate_call_graph();
-                self.invalidate_analysis();
-                Ok(true)
-            }
-            Err(e) => {
-                self.replace_project(None);
-                self.invalidate_call_graph();
-                self.invalidate_analysis();
-                Err(e)
-            }
+        let result = self.load_model(m1prj_path.to_path_buf(), None);
+        if result.is_err() {
+            self.replace_project(None);
+            self.invalidate_call_graph();
+            self.invalidate_analysis();
         }
+        result
     }
 
     /// Rebuild the cached project from edited `.m1prj` **text** (not disk), then
@@ -902,25 +903,34 @@ impl ProjectStore {
     /// previous model is **kept** (not cleared) — a transiently invalid edit
     /// shouldn't drop the whole project; `Err` is returned for logging.
     pub fn reload_from_m1prj_text(&self, m1prj_text: &str) -> Result<bool, String> {
-        let (root, m1prj_path) = {
-            let guard = self.inner.read().unwrap();
-            let Some(lp) = guard.as_ref() else {
-                return Ok(false);
-            };
-            (lp.root.clone(), lp.m1prj_path.clone())
+        let Some(path) = self.with_project(|p| p.map(|lp| lp.m1prj_path.clone())) else {
+            return Ok(false);
         };
+        self.load_model(path, Some(Arc::from(m1prj_text)))
+    }
+
+    fn load_model(
+        &self,
+        m1prj_path: PathBuf,
+        edited_xml: Option<Arc<str>>,
+    ) -> Result<bool, String> {
+        let root = m1prj_path.parent().unwrap_or(Path::new(".")).to_path_buf();
         let m1cfg_path = m1_workspace::find_config_file(&root);
         let dbc_paths = project_dbc_files(&root);
-        let mut project = Project::from_xml(m1prj_text)
-            .map_err(|e| e.to_string())
-            .and_then(|p| augment(p, &root, &m1cfg_path, &dbc_paths))?;
         let script_files = walk_scripts(&root);
-        // Re-infer return types against the refreshed model (as at load, #110).
-        let scripts = scripts_from_disk(&script_files);
-        project.infer_return_types(&m1_typecheck::parsed::parse_all(&scripts));
+        let (inferred_from, scripts) = scripts_from_disk(&script_files);
+        let project = build_model(
+            &m1prj_path,
+            edited_xml.as_deref(),
+            &m1cfg_path,
+            &dbc_paths,
+            &m1_typecheck::parsed::parse_all(&scripts),
+        )?;
         let script_symbols = script_symbol_index(&project);
         self.replace_project(Some(LoadedProject {
             project: Arc::new(project),
+            inferred_from,
+            edited_xml,
             root,
             m1prj_path,
             m1cfg_path,

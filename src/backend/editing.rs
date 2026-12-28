@@ -16,6 +16,9 @@ impl Backend {
         params: DocumentFormattingParams,
     ) -> Result<Option<Vec<TextEdit>>> {
         let uri = params.text_document.uri;
+        if !self.owns_document(&uri) {
+            return Ok(None);
+        }
         Ok(self
             .docs
             .get(&uri)
@@ -27,6 +30,9 @@ impl Backend {
         params: DocumentRangeFormattingParams,
     ) -> Result<Option<Vec<TextEdit>>> {
         let uri = params.text_document.uri;
+        if !self.owns_document(&uri) {
+            return Ok(None);
+        }
         Ok(self
             .docs
             .get(&uri)
@@ -42,6 +48,9 @@ impl Backend {
         // it (m1-fmt #98), so this re-indents exactly the closed construct.
         let pos = params.text_document_position.position;
         let uri = params.text_document_position.text_document.uri;
+        if !self.owns_document(&uri) {
+            return Ok(None);
+        }
         let range = tower_lsp::lsp_types::Range::new(
             Position::new(pos.line, 0),
             Position::new(pos.line, pos.character),

@@ -53,10 +53,29 @@ impl Backend {
             .to_string()
     }
 
+    /// A parent client's recursive file pattern also matches nested projects.
+    /// Recheck ownership on each request because markers can change while a
+    /// buffer is open. Projectless clients still handle standalone scripts.
+    pub(super) fn owns_document(&self, uri: &Url) -> bool {
+        let Ok(path) = uri.to_file_path() else {
+            return true;
+        };
+        self.store.with_project(|project| {
+            project.is_none_or(|lp| crate::project_store::belongs_to_project(&lp.root, &path))
+        })
+    }
+
     /// Bundle an open document's text / line index / encoding / basename for a
     /// request handler ([`DocContext`]). `None` when the document isn't open — the
     /// caller returns its empty response.
     pub(super) fn doc_context(&self, uri: &Url) -> Option<DocContext> {
+        if !self.owns_document(uri) {
+            return None;
+        }
+        self.open_document(uri)
+    }
+
+    pub(super) fn open_document(&self, uri: &Url) -> Option<DocContext> {
         let doc = self.docs.get(uri)?;
         Some(DocContext {
             revision: doc.revision,
