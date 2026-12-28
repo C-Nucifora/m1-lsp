@@ -82,11 +82,20 @@ const OFFLINE_MAX_DURATION_S: f64 = 2.0;
 /// Evaluate one source. Resolve relative paths against the directory
 /// containing `Project.m1prj`.
 pub fn evaluate(lp: &LoadedProject, cfg: &EvalConfig) -> EvalOutcome {
+    evaluate_with_config(lp, cfg, lp.m1cfg_path.as_deref())
+}
+
+/// Debug replay can intentionally omit a calibration discovered by the editor.
+pub(crate) fn evaluate_with_config(
+    lp: &LoadedProject,
+    cfg: &EvalConfig,
+    calibration: Option<&Path>,
+) -> EvalOutcome {
     let provenance = Provenance::resolve(&lp.root, cfg);
     let result = match &provenance {
-        Provenance::Scenario(path) => run_scenario_file(lp, path),
-        Provenance::Log(path) => run_log_counterfactual(lp, path, &[]),
-        Provenance::OfflineDefault => load_engine(lp).and_then(|engine| {
+        Provenance::Scenario(path) => run_scenario_file(lp, path, calibration),
+        Provenance::Log(path) => run_log_counterfactual(lp, path, &[], calibration),
+        Provenance::OfflineDefault => load_engine(lp, calibration).and_then(|engine| {
             engine
                 .run(&offline_scenario(lp))
                 .map_err(|e| failure("Offline run", &e))
@@ -178,7 +187,11 @@ pub(crate) fn read_scenario(path: &Path) -> Result<String, String> {
 }
 
 /// Load and run a configured TOML or JSON scenario.
-fn run_scenario_file(lp: &LoadedProject, path: &Path) -> Result<Trace, String> {
+fn run_scenario_file(
+    lp: &LoadedProject,
+    path: &Path,
+    calibration: Option<&Path>,
+) -> Result<Trace, String> {
     let text = read_scenario(path)?;
     let ext = path
         .extension()
@@ -200,7 +213,7 @@ fn run_scenario_file(lp: &LoadedProject, path: &Path) -> Result<Trace, String> {
             "The embedded evaluator cannot apply [simulation]. Use the trace debugger with a compatible m1-eval. Set M1_EVAL_PATH and restart the server.".into(),
         );
     }
-    load_engine(lp)?
+    load_engine(lp, calibration)?
         .run(&scenario)
         .map_err(|e| failure("The scenario run", &e))
 }
@@ -241,8 +254,9 @@ fn run_log_counterfactual(
     lp: &LoadedProject,
     path: &Path,
     overrides: &[String],
+    calibration: Option<&Path>,
 ) -> Result<Trace, String> {
-    let mut engine = load_engine(lp)?;
+    let mut engine = load_engine(lp, calibration)?;
     engine.load_log(path).map_err(log_error)?;
     for spec in overrides {
         engine
@@ -298,13 +312,13 @@ fn embedded_scope_matches(lp: &LoadedProject) -> std::io::Result<bool> {
 }
 
 /// Build an [`Engine`] from the project's `.m1prj` and optional calibration.
-fn load_engine(lp: &LoadedProject) -> Result<Engine, String> {
+fn load_engine(lp: &LoadedProject, calibration: Option<&Path>) -> Result<Engine, String> {
     if !embedded_scope_matches(lp).map_err(|_| "Cannot verify project sources.".to_string())? {
         return Err(
             "The embedded evaluator cannot isolate this project's sources. Check for nested projects and linked files, or use the debugger with m1-eval --strict-inputs.".into(),
         );
     }
-    Engine::load(&lp.m1prj_path, lp.m1cfg_path.as_deref())
+    Engine::load(&lp.m1prj_path, calibration)
         .map_err(|e| failure("Loading the project for evaluation", &e))
 }
 
@@ -458,6 +472,12 @@ mod tests {
                 .expect("Output column present");
             // 0.03 s at 100 Hz = 3 ticks; Output = 20 * 2.5 (Gain) = 50 each.
             assert_eq!(col, &vec![crate::eval::Value::m1_float(50.0); 3]);
+            let replay = evaluate_with_config(lp, &cfg, None);
+            assert!(replay.issues.is_empty(), "{:?}", replay.issues);
+            assert_eq!(
+                replay.trace.channels["Root.Demo.Output"],
+                vec![crate::eval::Value::m1_float(0.0); 3]
+            );
         });
     }
 
@@ -694,8 +714,13 @@ mod tests {
         .unwrap();
         with_mini(|lp| {
             // Override Speed so the Demo.Update cone (which reads Speed) recomputes.
-            let trace = run_log_counterfactual(lp, &log, &["Root.Demo.Speed=40".to_string()])
-                .expect("log counterfactual with an override succeeds");
+            let trace = run_log_counterfactual(
+                lp,
+                &log,
+                &["Root.Demo.Speed=40".to_string()],
+                lp.m1cfg_path.as_deref(),
+            )
+            .expect("log counterfactual with an override succeeds");
             assert!(
                 trace.channels.contains_key("Root.Demo.Output"),
                 "the recomputed cone carries Output: {:?}",

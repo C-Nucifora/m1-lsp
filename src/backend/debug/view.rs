@@ -82,7 +82,7 @@ impl Replay {
     }
 
     fn source(&self, event: &Event, enc: PositionEncoding) -> Option<Location> {
-        let (uri, index) = self.scripts.get(&event.script)?;
+        let (uri, index) = self.scripts.get(&event.script.to_ascii_lowercase())?;
         let text = index.shared_text();
         text.get(event.offset..event.end)?;
         Some(Location::new(
@@ -158,7 +158,7 @@ impl Replay {
                     .is_none_or(|condition| condition.matches(*t))
                     && stop.source.is_none_or(|(name, line)| {
                         self.events()[self.at_tick(*t)].iter().any(|event| {
-                            event.script == name
+                            event.script.eq_ignore_ascii_case(name)
                                 && self
                                     .source(event, enc)
                                     .is_some_and(|loc| loc.range.start.line == line)
@@ -205,7 +205,7 @@ impl Replay {
         Ok(ids.into_iter().map(|i| {
             let e = &events[i];
             let location = self.source(e, enc);
-            let expression = self.scripts.get(&e.script).and_then(|(_, index)|
+            let expression = self.scripts.get(&e.script.to_ascii_lowercase()).and_then(|(_, index)|
                 index.shared_text().get(e.offset..e.end).map(str::to_owned));
             json!({"id": i, "tick": e.tick, "phase": e.phase, "kind": e.kind, "name": e.name,
                 "value": e.value, "inputs": e.inputs, "script": e.script, "location": location, "expression": expression})

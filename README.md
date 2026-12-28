@@ -144,11 +144,15 @@ time axes. Both accept an optional `config` file URI and `overrides` object
 keyed by channel path. Overrides are temporary numbers or booleans. A
 scenario also accepts `{"series":[[0,20],[0.1,100]]}` as an override value.
 
-For source breakpoints, input overrides and calculations, install an
-`m1-eval` build supporting `--debug-trace` next to the server or on
+The server uses the project's calibration by default. To replay a CI case
+that omitted its calibration, set `"skipProjectConfig": true` on both
+`run` and any `baseline`. An explicit `config` always takes precedence.
+
+For source breakpoints, input overrides, explicit `config` files and
+calculations, install an `m1-eval` build supporting `--debug-trace`
+and `--strict-inputs` next to the server or on
 `PATH`. The server checks `M1_EVAL_PATH` first. Otherwise, the embedded
 evaluator still supports channel playback, conditions and comparisons.
-Runs use the project's calibration unless you supply a different `config`.
 The debugger checks `m1-eval --capabilities` for each model requested by
 `[simulation]`. If support is missing, it stops before running the scenario.
 Hover and inlay hints use the embedded evaluator and hide values for these

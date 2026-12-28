@@ -765,10 +765,18 @@ fn trace_extension_plays_saved_channels_and_rejects_foreign_or_unsaved_sources()
         <Component Classname="BuiltIn.GroupCompound" Name="Root.Fan"/>
         <Component Classname="BuiltIn.Channel" Name="Root.Fan.Speed"><Props Type="f32"/></Component>
         <Component Classname="BuiltIn.Channel" Name="Root.Fan.Output"><Props Type="f32"/></Component>
+        <Component Classname="BuiltIn.Parameter" Name="Root.Fan.Gain"><Props Type="f32"/></Component>
         <Component Classname="BuiltIn.FuncUser" Filename="Fan.Update.m1scr" Name="Root.Fan.Update"/>
     </Project>"#;
-    let script = "Output = Speed * 2;\n";
-    std::fs::write(root.join("Project.m1prj"), xml).unwrap();
+    let script = "Output = Speed * Gain;\n";
+    std::fs::write(root.join("PROJECT.M1PRJ"), xml).unwrap();
+    std::fs::write(
+        root.join("parameters.m1cfg"),
+        r#"<Configuration><Group Name=""><Parameter Name="Fan.Gain">
+        <Cell Type="f32"><![CDATA[2.0]]></Cell>
+        </Parameter></Group></Configuration>"#,
+    )
+    .unwrap();
     std::fs::write(root.join("Fan.Update.m1scr"), script).unwrap();
     std::fs::write(
         root.join("input.toml"),
@@ -786,7 +794,7 @@ const = 20.0
     let mut client = Client::start(json!({}), Some(&root.join("missing-evaluator")));
     client.open(uri("Fan.Update.m1scr").as_str(), script);
     let params = json!({
-        "project":uri("Project.m1prj"), "run":{"input":uri("input.toml")},
+        "project":uri("PROJECT.M1PRJ"), "run":{"input":uri("input.toml")},
         "watches":["Root.Fan.Output"], "breakpoints":[{"condition":"Root.Fan.Output == 40"}],
         "advance":"next"
     });
@@ -797,6 +805,12 @@ const = 20.0
         response["result"]["watches"][0]["samples"][1].as_f64(),
         Some(40.0)
     );
+    let mut compare = params.clone();
+    compare["baseline"] = json!({"input":uri("input.toml"),"skipProjectConfig":true});
+    let response = client.request("m1/debugTrace", compare);
+    let watch = &response["result"]["watches"][0];
+    assert_eq!(watch["samples"][1].as_f64(), Some(40.0), "{response}");
+    assert_eq!(watch["baseline"][1].as_f64(), Some(0.0), "{response}");
     let mut wrong = params.clone();
     wrong["project"] = json!(uri("unrelated/Project.m1prj"));
     assert!(client.request("m1/debugTrace", wrong)["error"].is_object());

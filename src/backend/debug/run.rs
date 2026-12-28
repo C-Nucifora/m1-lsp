@@ -1,7 +1,7 @@
 //! Read the optional execution trace from a local evaluator, or expose
 //! channel playback from the library already linked into m1-lsp.
-use crate::eval::engine::{read_scenario, simulation_models};
-use crate::eval::{EvalConfig, evaluate};
+use crate::eval::EvalConfig;
+use crate::eval::engine::{evaluate_with_config, read_scenario, simulation_models};
 use crate::line_index::LineIndex;
 use crate::project_store::LoadedProject;
 use serde::Deserialize;
@@ -14,10 +14,13 @@ use tower_lsp::jsonrpc::{Error, Result};
 use tower_lsp::lsp_types::Url;
 
 #[derive(Clone, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct RunSpec {
     input: Url,
     config: Option<Url>,
+    /// CI only passes a calibration when the suite explicitly selects one.
+    #[serde(default)]
+    skip_project_config: bool,
     #[serde(default)]
     overrides: BTreeMap<String, Value>,
 }
@@ -56,7 +59,11 @@ impl CacheKey {
                 ));
             }
         };
-        let config = spec.config.as_ref().map(local_file).transpose()?;
+        let config = match &spec.config {
+            Some(uri) => Some(local_file(uri)?),
+            None if spec.skip_project_config => None,
+            None => project.m1cfg_path.clone(),
+        };
         if let Some(path) = &config
             && !path
                 .extension()
@@ -72,7 +79,6 @@ impl CacheKey {
             .chain(project.script_files.iter())
             .chain(project.dbc_paths.iter())
             .chain(config.iter())
-            .chain(project.m1cfg_path.iter())
         {
             let meta = path.metadata().map_err(|_| Error::content_modified())?;
             files.push((
@@ -133,7 +139,7 @@ impl Replay {
         let mut data = if let Some(bin) = debug_binary() {
             run_cli(&bin, project, &key)?
         } else {
-            if !key.spec.overrides.is_empty() || key.config.is_some() {
+            if !key.spec.overrides.is_empty() || key.spec.config.is_some() {
                 return Err(Error::invalid_params(
                     "Calibration and input overrides require m1-eval with --debug-trace. Set M1_EVAL_PATH and restart the server.",
                 ));
@@ -144,34 +150,43 @@ impl Replay {
                 log: key.log.then(|| key.input.clone()),
                 ..EvalConfig::default()
             };
-            let result = evaluate(project, &config);
+            let result = evaluate_with_config(project, &config, key.config.as_deref());
             if let Some(issue) = result.issues.first() {
                 return Err(Error::invalid_params(issue.clone()));
             }
             serde_json::from_str(&result.trace.to_json()).map_err(|_| Error::internal_error())?
         };
         data.validate()?;
-        let mut scripts = BTreeMap::new();
-        let mut seen = BTreeSet::new();
-        if data.debug.is_some() {
-            for file in &project.script_files {
-                let Some(name) = file.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                // Events use basenames. Never guess between duplicate files.
-                if !seen.insert(name) {
-                    scripts.remove(name);
-                    continue;
-                }
-                if let (Ok(uri), Some(text)) =
-                    (Url::from_file_path(file), crate::disk_read::read_disk(file))
-                {
-                    scripts.insert(name.to_owned(), (uri, LineIndex::new(&text)));
-                }
-            }
-        }
+        let scripts = if data.debug.is_some() {
+            index_scripts(&project.script_files)
+        } else {
+            BTreeMap::new()
+        };
         Ok(Self { key, data, scripts })
     }
+}
+
+/// Events use XML-declared basenames. Preserve the actual file URI and
+/// leave ambiguous names unmapped even on a case-sensitive filesystem.
+pub(super) fn index_scripts(files: &[PathBuf]) -> BTreeMap<String, (Url, LineIndex)> {
+    let mut scripts = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for file in files {
+        let Some(name) = file.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let name = name.to_ascii_lowercase();
+        if !seen.insert(name.clone()) {
+            scripts.remove(&name);
+            continue;
+        }
+        if let (Ok(uri), Some(text)) =
+            (Url::from_file_path(file), crate::disk_read::read_disk(file))
+        {
+            scripts.insert(name, (uri, LineIndex::new(&text)));
+        }
+    }
+    scripts
 }
 
 impl Data {
@@ -186,6 +201,8 @@ impl Data {
         if let Some(debug) = &self.debug
             && (self.trace_version != Some(2)
                 || debug.version != 1
+                || self.time.windows(2).any(|pair| pair[0] >= pair[1])
+                || self.channel_sources.keys().ne(self.channels.keys())
                 || debug
                     .events
                     .windows(2)
@@ -301,7 +318,7 @@ fn run_cli(bin: &DebugBinary, project: &LoadedProject, key: &CacheKey) -> Result
         .arg(if key.log { "--log" } else { "--scenario" })
         .arg(&key.input)
         .args(["--debug-trace", "--strict-inputs"]);
-    if let Some(path) = key.config.as_ref().or(project.m1cfg_path.as_ref()) {
+    if let Some(path) = &key.config {
         cmd.arg("--config").arg(path);
     }
     for (name, value) in &key.spec.overrides {
