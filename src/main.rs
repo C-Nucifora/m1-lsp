@@ -61,7 +61,7 @@ async fn main() {
     });
 
     let store = Arc::new(m1_lsp::project_store::ProjectStore::new());
-    let (service, socket) = LspService::new(move |client| {
+    let (service, socket) = LspService::build(move |client| {
         m1_lsp::backend::Backend::with_backends(
             client,
             Box::new(m1_lsp::lint_backend::M1Lint::new()),
@@ -69,7 +69,9 @@ async fn main() {
             Box::new(m1_lsp::fmt_backend::M1Fmt::new()),
             store.clone(),
         )
-    });
+    })
+    .custom_method("m1/debugTrace", m1_lsp::backend::Backend::debug_trace)
+    .finish();
     // Handlers run as their own tasks and the serve window gets real headroom,
     // so a blocking scan in one request can't stall the serve loop (#336).
     Server::new(norm_rx, stdout, socket)

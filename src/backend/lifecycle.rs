@@ -399,7 +399,8 @@ impl Backend {
                             || self.store.is_watched(&path)
                     }
                     Some(m1_workspace::PROJECT_FILE) => {
-                        path.starts_with(root)
+                        path.parent() == Some(root.as_path())
+                            || (path.starts_with(root) && change.typ != FileChangeType::CHANGED)
                             || (!self.store.project_loaded()
                                 && path.parent().is_some_and(|dir| root.starts_with(dir)))
                     }

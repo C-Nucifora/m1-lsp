@@ -1,0 +1,285 @@
+//! Read the optional execution trace from a local evaluator, or expose
+//! channel playback from the library already linked into m1-lsp.
+use crate::eval::{EvalConfig, evaluate};
+use crate::line_index::LineIndex;
+use crate::project_store::LoadedProject;
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::SystemTime;
+use tower_lsp::jsonrpc::{Error, Result};
+use tower_lsp::lsp_types::Url;
+
+#[derive(Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RunSpec {
+    input: Url,
+    config: Option<Url>,
+    #[serde(default)]
+    overrides: BTreeMap<String, Value>,
+}
+
+#[derive(PartialEq)]
+pub(super) struct CacheKey {
+    spec: RunSpec,
+    input: PathBuf,
+    log: bool,
+    config: Option<PathBuf>,
+    files: Vec<(PathBuf, u64, SystemTime)>,
+}
+
+fn local_file(uri: &Url) -> Result<PathBuf> {
+    uri.to_file_path()
+        .ok()
+        .filter(|p| p.is_file())
+        .ok_or_else(|| Error::invalid_params("Choose an existing local file."))
+}
+
+impl CacheKey {
+    pub(super) fn read(project: &LoadedProject, spec: &RunSpec) -> Result<Self> {
+        let input = local_file(&spec.input)?;
+        let log = match input
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "csv" => true,
+            "toml" | "json" => false,
+            _ => {
+                return Err(Error::invalid_params(
+                    "Choose a TOML or JSON scenario, or a CSV log.",
+                ));
+            }
+        };
+        let config = spec.config.as_ref().map(local_file).transpose()?;
+        if let Some(path) = &config
+            && !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("m1cfg"))
+        {
+            return Err(Error::invalid_params(
+                "The calibration must be an .m1cfg file.",
+            ));
+        }
+        let mut files = Vec::new();
+        for path in [&project.m1prj_path, &input]
+            .into_iter()
+            .chain(project.script_files.iter())
+            .chain(project.dbc_paths.iter())
+            .chain(config.iter())
+            .chain(project.m1cfg_path.iter())
+        {
+            let meta = path.metadata().map_err(|_| Error::content_modified())?;
+            files.push((
+                path.clone(),
+                meta.len(),
+                meta.modified().map_err(|_| Error::content_modified())?,
+            ));
+        }
+        Ok(Self {
+            spec: spec.clone(),
+            input,
+            log,
+            config,
+            files,
+        })
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct Data {
+    pub time: Vec<f64>,
+    pub channels: BTreeMap<String, Vec<Value>>,
+    #[serde(default)]
+    pub channel_sources: BTreeMap<String, Vec<Option<String>>>,
+    #[serde(default)]
+    pub external: BTreeSet<String>,
+    pub debug: Option<Execution>,
+    trace_version: Option<u32>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Execution {
+    pub version: u32,
+    pub events: Vec<Event>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Event {
+    pub tick: usize,
+    pub phase: String,
+    pub script: String,
+    pub offset: usize,
+    pub end: usize,
+    pub kind: String,
+    pub name: String,
+    pub value: Value,
+    pub inputs: Vec<usize>,
+}
+
+pub(super) struct Replay {
+    pub key: CacheKey,
+    pub data: Data,
+    pub scripts: BTreeMap<String, (Url, LineIndex)>,
+}
+
+impl Replay {
+    pub(super) fn build(project: &LoadedProject, key: CacheKey) -> Result<Self> {
+        let mut data = if let Some(bin) = debug_binary() {
+            run_cli(&bin, project, &key)?
+        } else {
+            if !key.spec.overrides.is_empty() || key.config.is_some() {
+                return Err(Error::invalid_params(
+                    "Calibration and input overrides require m1-eval with --debug-trace. Set M1_EVAL_PATH and restart the server.",
+                ));
+            }
+            let config = EvalConfig {
+                enabled: true,
+                scenario: (!key.log).then(|| key.input.clone()),
+                log: key.log.then(|| key.input.clone()),
+                ..EvalConfig::default()
+            };
+            let result = evaluate(project, &config);
+            if let Some(issue) = result.issues.first() {
+                return Err(Error::invalid_params(issue.clone()));
+            }
+            serde_json::from_str(&result.trace.to_json()).map_err(|_| Error::internal_error())?
+        };
+        data.validate()?;
+        let mut scripts = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        if data.debug.is_some() {
+            for file in &project.script_files {
+                let Some(name) = file.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                // Events use basenames. Never guess between duplicate files.
+                if !seen.insert(name) {
+                    scripts.remove(name);
+                    continue;
+                }
+                if let (Ok(uri), Some(text)) =
+                    (Url::from_file_path(file), crate::disk_read::read_disk(file))
+                {
+                    scripts.insert(name.to_owned(), (uri, LineIndex::new(&text)));
+                }
+            }
+        }
+        Ok(Self { key, data, scripts })
+    }
+}
+
+impl Data {
+    pub(super) fn validate(&mut self) -> Result<()> {
+        let bad = || {
+            Error::invalid_params("The evaluator returned an incompatible trace. Update m1-eval.")
+        };
+        let n = self.time.len();
+        if n == 0 {
+            return Err(Error::invalid_params("The simulation contains no ticks."));
+        }
+        if let Some(debug) = &self.debug
+            && (self.trace_version != Some(2)
+                || debug.version != 1
+                || debug
+                    .events
+                    .windows(2)
+                    .any(|pair| pair[0].tick > pair[1].tick)
+                || debug.events.iter().enumerate().any(|(i, e)| {
+                    e.tick >= n || e.offset > e.end || e.inputs.iter().any(|&j| j >= i)
+                })
+                || self
+                    .channel_sources
+                    .values()
+                    .any(|column| column.len() != n))
+        {
+            return Err(bad());
+        }
+        for column in self.channels.values_mut() {
+            if column.len() > n || (self.debug.is_some() && column.len() != n) {
+                return Err(bad());
+            }
+            // The embedded runner holds each value after the first write.
+            // Its legacy dense columns omit the initial unwritten ticks.
+            if column.len() < n {
+                column.splice(0..0, std::iter::repeat_n(Value::Null, n - column.len()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Executable selection belongs to the operator's environment. Neither
+/// workspace config nor an incoming LSP request can select a program to run.
+fn debug_binary() -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "m1-eval.exe"
+    } else {
+        "m1-eval"
+    };
+    let bin = std::env::var_os("M1_EVAL_PATH")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .map(|p| p.with_file_name(name))
+                .filter(|p| p.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from(name));
+    let probe = Command::new(&bin)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let help = String::from_utf8_lossy(&probe.stdout);
+    (probe.status.success() && help.contains("--debug-trace") && help.contains("--strict-inputs"))
+        .then_some(bin)
+}
+
+fn run_cli(bin: &Path, project: &LoadedProject, key: &CacheKey) -> Result<Data> {
+    let mut cmd = Command::new(bin);
+    cmd.stdin(Stdio::null())
+        .arg("--project")
+        .arg(&project.m1prj_path)
+        .arg(if key.log { "--log" } else { "--scenario" })
+        .arg(&key.input)
+        .args(["--debug-trace", "--strict-inputs"]);
+    if let Some(path) = &key.config {
+        cmd.arg("--config").arg(path);
+    }
+    for (name, value) in &key.spec.overrides {
+        if name.trim().is_empty()
+            || name.contains(['=', '\0', '\n', '\r'])
+            || !(value.is_number()
+                || value.is_boolean()
+                || (!key.log && value.get("series").is_some_and(Value::is_array)))
+        {
+            return Err(Error::invalid_params(
+                "Use a numeric or boolean override, or a scenario series of [time, value] pairs.",
+            ));
+        }
+        cmd.arg(if key.log { "--override" } else { "--set-input" })
+            .arg(format!("{name}={value}"));
+    }
+    let output = cmd
+        .output()
+        .map_err(|_| Error::invalid_params("Cannot start m1-eval. Check M1_EVAL_PATH."))?;
+    // Evaluator stderr can contain raw telemetry, private paths and scripts.
+    if !output.status.success() {
+        return Err(Error::invalid_params(
+            "m1-eval rejected this run. Check the saved files, input names and override values with --strict-inputs.",
+        ));
+    }
+    let data: Data = serde_json::from_slice(&output.stdout)
+        .map_err(|_| Error::invalid_params("Cannot decode --debug-trace JSON. Update m1-eval."))?;
+    if data.debug.is_none() {
+        return Err(Error::invalid_params(
+            "m1-eval omitted debug events. Update m1-eval.",
+        ));
+    }
+    Ok(data)
+}

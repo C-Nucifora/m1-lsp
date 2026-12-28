@@ -34,6 +34,8 @@ use crate::project_store::ProjectStore;
 mod capabilities;
 mod config;
 mod context;
+mod debug;
+pub use debug::DebugRequest;
 mod diagnostics;
 mod editing;
 mod eval_requests;
@@ -98,6 +100,7 @@ pub struct Backend {
     /// no engine is ever built. This is intentionally *not* part of `M1Config`
     /// (whose `M1ToolsConfig` is tag-pinned with no `[eval]` section).
     eval_config: std::sync::RwLock<EvalConfig>,
+    debug_cache: debug::Cache,
     /// The last editor settings (`initializationOptions` / `didChangeConfiguration`),
     /// the middle precedence layer beneath `m1-tools.toml`.
     editor_settings: std::sync::RwLock<Option<serde_json::Value>>,
@@ -165,6 +168,7 @@ impl Backend {
             code_lens_refresh_support: std::sync::atomic::AtomicBool::new(false),
             config: std::sync::RwLock::new(M1Config::default()),
             eval_config: std::sync::RwLock::new(EvalConfig::default()),
+            debug_cache: debug::Cache::default(),
             editor_settings: std::sync::RwLock::new(None),
             config_root: std::sync::RwLock::new(None),
             semtok_prev: DashMap::new(),

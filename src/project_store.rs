@@ -397,7 +397,7 @@ impl ProjectStore {
     /// Every accessor goes through this, so nothing holds the `inner` lock
     /// while it computes; a queued reload writer only ever waits for a pointer
     /// clone.
-    fn snapshot(&self) -> Option<Arc<LoadedProject>> {
+    pub(crate) fn snapshot(&self) -> Option<Arc<LoadedProject>> {
         self.inner.read().unwrap().clone()
     }
 

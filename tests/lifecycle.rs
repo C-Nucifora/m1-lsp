@@ -22,7 +22,15 @@ impl Drop for Client {
 
 impl Client {
     fn new(capabilities: Value) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_m1-lsp"))
+        Self::start(capabilities, None)
+    }
+
+    fn start(capabilities: Value, evaluator: Option<&std::path::Path>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_m1-lsp"));
+        if let Some(binary) = evaluator {
+            command.env("M1_EVAL_PATH", binary);
+        }
+        let mut child = command
             .arg("--stdio")
             .env("TOKIO_WORKER_THREADS", "2")
             .stdin(Stdio::piped())
@@ -746,4 +754,66 @@ fn callers_get_fresh_inferred_return_types_after_save_or_watcher_events() {
         json!({"changes":[{"uri":uri(&compute),"type":2}]}),
     );
     assert!(!mismatch(&mut client));
+}
+
+#[test]
+fn trace_extension_plays_saved_channels_and_rejects_foreign_or_unsaved_sources() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let uri = |name| tower_lsp::lsp_types::Url::from_file_path(root.join(name)).unwrap();
+    let xml = r#"<Project>
+        <Component Classname="BuiltIn.GroupCompound" Name="Root.Fan"/>
+        <Component Classname="BuiltIn.Channel" Name="Root.Fan.Speed"><Props Type="f32"/></Component>
+        <Component Classname="BuiltIn.Channel" Name="Root.Fan.Output"><Props Type="f32"/></Component>
+        <Component Classname="BuiltIn.FuncUser" Filename="Fan.Update.m1scr" Name="Root.Fan.Update"/>
+    </Project>"#;
+    let script = "Output = Speed * 2;\n";
+    std::fs::write(root.join("Project.m1prj"), xml).unwrap();
+    std::fs::write(root.join("Fan.Update.m1scr"), script).unwrap();
+    std::fs::write(
+        root.join("input.toml"),
+        r#"mode = "function"
+target = "Fan.Update"
+duration_s = 0.03
+base_rate_hz = 100.0
+[[inputs]]
+channel = "Root.Fan.Speed"
+const = 20.0
+"#,
+    )
+    .unwrap();
+    // Force the embedded path, even when an unrelated CLI is installed on PATH.
+    let mut client = Client::start(json!({}), Some(&root.join("missing-evaluator")));
+    client.open(uri("Fan.Update.m1scr").as_str(), script);
+    let params = json!({
+        "project":uri("Project.m1prj"), "run":{"input":uri("input.toml")},
+        "watches":["Root.Fan.Output"], "breakpoints":[{"condition":"Root.Fan.Output == 40"}],
+        "advance":"next"
+    });
+    let response = client.request("m1/debugTrace", params.clone());
+    assert_eq!(response["result"]["tick"], 1, "{response}");
+    assert_eq!(response["result"]["execution"], false);
+    assert_eq!(
+        response["result"]["watches"][0]["samples"][1].as_f64(),
+        Some(40.0)
+    );
+    let mut wrong = params.clone();
+    wrong["project"] = json!(uri("unrelated/Project.m1prj"));
+    assert!(client.request("m1/debugTrace", wrong)["error"].is_object());
+    let mut unsupported = params.clone();
+    unsupported["run"]["overrides"] = json!({"Root.Fan.Speed":12.0});
+    assert!(
+        client.request("m1/debugTrace", unsupported)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--debug-trace")
+    );
+    client.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":uri("Fan.Update.m1scr"),"version":2},
+            "contentChanges":[{"text":"Output = 0;"}]
+        }),
+    );
+    assert!(client.request("m1/debugTrace", params)["error"].is_object());
 }

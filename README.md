@@ -114,6 +114,44 @@ source file's size and modification time. A change rebuilds the trace
 and refreshes visible inlays. Resend the same configuration to force a
 reload if an edit preserved both.
 
+## Replay a saved simulation
+
+Clients can check `capabilities.experimental.m1TraceDebugger` and send the
+custom `m1/debugTrace` request over the existing local stdio connection.
+Use file URIs for the project and input. Ticks and source lines are zero-based.
+
+```json
+{
+  "project": "file:///example/Project.m1prj",
+  "run": { "input": "file:///example/scenario.toml" },
+  "tick": 0,
+  "watches": ["Root.Fan.Requested"],
+  "breakpoints": [{ "condition": "Root.Fan.Temperature >= 95" }],
+  "advance": "next"
+}
+```
+
+The result contains the selected tick and time, watch samples, the first
+difference for each changed channel and the calculations at this tick.
+Pass a calculation ID as `inspect` to follow its dependencies across ticks.
+Set `advance` to `next` or `previous` to find the next matching breakpoint.
+A breakpoint can include `uri` and `line`, a channel condition, or both.
+Conditions compare a channel to a JSON scalar using `==`, `!=`, `>`, `>=`,
+`<` or `<=`. Ordering requires numbers. Missing samples never trigger a stop.
+
+Use `baseline` with the same shape as `run` to compare two runs on identical
+time axes. Both accept an optional `config` file URI and `overrides` object
+keyed by channel path. Overrides are temporary numbers or booleans. A
+scenario also accepts `{"series":[[0,20],[0.1,100]]}` as an override value.
+
+For source breakpoints, input overrides and calculations, install an
+`m1-eval` build supporting `--debug-trace` next to the server or on
+`PATH`. The server checks `M1_EVAL_PATH` first. Otherwise, the embedded
+evaluator still supports channel playback, conditions and comparisons.
+The debugger uses saved files. Close the session with `{"project":"file:///example/Project.m1prj","close":true}`
+to discard cached runs. Traces can contain private project values and
+script excerpts. Keep protocol logs private.
+
 ## Development
 
 `m1-lsp` depends on every other crate in the toolchain (via versioned git-tag
