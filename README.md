@@ -38,6 +38,15 @@ same channel written group-relative in one script and read full-path in
 another collapses onto one entity — navigation follows the project's real
 data flow, not textual spellings.
 
+Each server resolves navigation and diagnostics within its own project. A
+nested `Project.m1prj` starts a separate project. Saving a script refreshes
+inferred return types and channel writes for callers in the same project.
+
+Workspace symbol search accepts a path fragment and filters. For example,
+`tag:"Cooling Fan" security:"Master Calibration"` finds matching components
+and `rate:100Hz Fan` finds scheduled fan scripts. Rates also accept plain
+numbers or `Startup`. Use JSON string escaping for quotes in a tag.
+
 ## Install
 
 Prebuilt binaries for Linux x64, Windows x64, and Apple-Silicon macOS are
