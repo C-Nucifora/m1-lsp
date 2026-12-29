@@ -35,6 +35,16 @@ pub struct LoadedProject {
 }
 
 impl LoadedProject {
+    /// The file watcher can lag behind a debugger request. A replay must use
+    /// the same scripts, databases and default calibration as its source index.
+    pub(crate) fn source_membership_matches_disk(&self, use_project_config: bool) -> bool {
+        let files = project_files(&self.root);
+        !files.incomplete
+            && files.scripts == self.script_files
+            && files.dbcs == self.dbc_paths
+            && (!use_project_config || project_config(&self.root) == self.m1cfg_path)
+    }
+
     /// The definition [`Location`] of a project symbol: its backing script/DBC
     /// file (at the start) for file-backed symbols, else the `.m1prj` at the
     /// symbol's declared line. `None` if no definition site is known or the path
@@ -137,13 +147,20 @@ pub(crate) fn contained_join(root: &Path, filename: &str) -> Option<PathBuf> {
     Some(root.join(rel))
 }
 
+#[derive(Default)]
+struct ProjectFiles {
+    scripts: Vec<PathBuf>,
+    dbcs: Vec<PathBuf>,
+    // Navigation can use a partial index. A replay needs a verified file set.
+    incomplete: bool,
+}
+
 /// The pinned workspace walk only accepts lowercase extensions. Keep its
 /// symlink and depth rules while collecting both kinds of source in one pass.
 /// Replace this adapter when the shared project-aware walk is released.
-fn project_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn project_files(root: &Path) -> ProjectFiles {
     const MAX_WALK_DEPTH: usize = 64; // m1-workspace v0.14.1
-    let mut scripts = Vec::new();
-    let mut dbcs = Vec::new();
+    let mut files = ProjectFiles::default();
     let root = if root.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -152,14 +169,18 @@ fn project_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut pending = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
+            files.incomplete = true;
             continue;
         };
-        let entries: Vec<_> = entries.flatten().collect();
+        let entries: Vec<_> = entries
+            .filter_map(|entry| entry.inspect_err(|_| files.incomplete = true).ok())
+            .collect();
         if depth > 0 && entries.iter().any(is_project_marker) {
             continue;
         }
         for entry in entries {
             let Ok(kind) = entry.file_type() else {
+                files.incomplete = true;
                 continue;
             };
             let path = entry.path();
@@ -171,16 +192,16 @@ fn project_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
                 && let Some(ext) = path.extension()
             {
                 if ext.eq_ignore_ascii_case(m1_workspace::SCRIPT_EXT) {
-                    scripts.push(path);
+                    files.scripts.push(path);
                 } else if ext.eq_ignore_ascii_case(m1_workspace::DBC_EXT) {
-                    dbcs.push(path);
+                    files.dbcs.push(path);
                 }
             }
         }
     }
-    scripts.sort();
-    dbcs.sort();
-    (scripts, dbcs)
+    files.scripts.sort();
+    files.dbcs.sort();
+    files
 }
 
 fn is_project_marker(entry: &std::fs::DirEntry) -> bool {
@@ -535,7 +556,7 @@ impl ProjectStore {
                 // Copy only the file metadata when a reader retains a snapshot.
                 // The immutable model may contain valid unsaved project edits.
                 let project = Arc::make_mut(project);
-                project.script_files = project_files(&project.root).0;
+                project.script_files = project_files(&project.root).scripts;
                 self.bump_generation();
             }
         }
@@ -1029,7 +1050,11 @@ impl ProjectStore {
     ) -> Result<bool, String> {
         let root = m1prj_path.parent().unwrap_or(Path::new(".")).to_path_buf();
         let m1cfg_path = project_config(&root);
-        let (script_files, dbc_paths) = project_files(&root);
+        let ProjectFiles {
+            scripts: script_files,
+            dbcs: dbc_paths,
+            ..
+        } = project_files(&root);
         let (inferred_from, scripts) = scripts_from_disk(&script_files);
         let project = build_model(
             &m1prj_path,
@@ -1120,7 +1145,7 @@ mod tests {
                 absolute.clone(),
                 absolute.join("relative"),
             ] {
-                let (scripts, dbcs) = project_files(&root);
+                let ProjectFiles { scripts, dbcs, .. } = project_files(&root);
                 assert_eq!(scripts.len(), 2, "root={root:?}");
                 assert_eq!(dbcs.len(), 1, "root={root:?}");
             }
@@ -1180,7 +1205,7 @@ mod tests {
             store.snapshot().unwrap().m1prj_path,
             root.join("archive/PROJECT.M1PRJ")
         );
-        let (scripts, dbcs) = project_files(root);
+        let ProjectFiles { scripts, dbcs, .. } = project_files(root);
         assert_eq!(scripts, [root.join("scripts/DEMO.UPDATE.M1SCR")]);
         assert_eq!(dbcs, [root.join("scripts/Bus.M1Dbc")]);
         assert!(!belongs_to_project(

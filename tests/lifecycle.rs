@@ -840,7 +840,8 @@ fn trace_extension_plays_saved_channels_and_rejects_foreign_or_unsaved_sources()
         </Parameter></Group></Configuration>"#,
     )
     .unwrap();
-    std::fs::write(root.join("Fan.Update.m1scr"), script).unwrap();
+    std::fs::create_dir(root.join("Scripts")).unwrap();
+    std::fs::write(root.join("Scripts/Fan.Update.m1scr"), script).unwrap();
     std::fs::write(
         root.join("input.toml"),
         r#"mode = "function"
@@ -855,7 +856,7 @@ const = 20.0
     .unwrap();
     // Force the embedded path, even when an unrelated CLI is installed on PATH.
     let mut client = Client::start(json!({}), Some(&root.join("missing-evaluator")));
-    client.open(uri("Fan.Update.m1scr").as_str(), script);
+    client.open(uri("Scripts/Fan.Update.m1scr").as_str(), script);
     let params = json!({
         "project":uri("PROJECT.M1PRJ"), "run":{"input":uri("input.toml")},
         "watches":["Root.Fan.Output"], "breakpoints":[{"condition":"Root.Fan.Output == 40"}],
@@ -868,6 +869,14 @@ const = 20.0
         response["result"]["watches"][0]["samples"][1].as_f64(),
         Some(40.0)
     );
+    // No watcher event has arrived. None of the stamped files changed, but
+    // the existing script now belongs to a different project.
+    let marker = root.join("Scripts/PROJECT.M1PRJ");
+    std::fs::write(&marker, "<Project/>").unwrap();
+    let stale = client.request("m1/debugTrace", params.clone());
+    assert_eq!(stale["error"]["code"], -32801, "{stale}");
+    std::fs::remove_file(marker).unwrap();
+
     let mut compare = params.clone();
     compare["baseline"] = json!({"input":uri("input.toml"),"skipProjectConfig":true});
     let response = client.request("m1/debugTrace", compare);
@@ -888,7 +897,7 @@ const = 20.0
     client.notify(
         "textDocument/didChange",
         json!({
-            "textDocument":{"uri":uri("Fan.Update.m1scr"),"version":2},
+            "textDocument":{"uri":uri("Scripts/Fan.Update.m1scr"),"version":2},
             "contentChanges":[{"text":"Output = 0;"}]
         }),
     );

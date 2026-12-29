@@ -88,11 +88,42 @@ fn repeated_script_names_never_resolve_to_the_wrong_file() {
 }
 
 #[test]
+fn replay_checks_script_and_database_membership_before_the_watcher_runs() {
+    let (temp, replay, params) = fixture();
+    let root = temp.path();
+    let store = ProjectStore::new();
+    store.load_from(&root.join("Project.m1prj")).unwrap();
+    let project = store.snapshot().unwrap();
+    let spec = request(params).run.unwrap();
+    let key = || CacheKey::read(&project, &spec);
+    let folder = root.join("Other");
+    std::fs::create_dir(&folder).unwrap();
+    let marker = folder.join("Project.M1PRJ");
+    for name in ["Extra.M1Scr", "Bus.M1Dbc"] {
+        let path = folder.join(name);
+        std::fs::write(&marker, "<Project/>").unwrap();
+        std::fs::write(&path, "").unwrap();
+        assert!(key().unwrap() == replay.key, "ignore child sources");
+        std::fs::remove_file(&marker).unwrap();
+        assert!(key().is_err(), "the parent now owns {name}");
+        std::fs::remove_file(&path).unwrap();
+        assert!(key().unwrap() == replay.key);
+    }
+}
+
+#[test]
 fn ci_runs_only_track_calibrations_selected_by_the_suite() {
     let (temp, _, params) = fixture();
     let config = temp.path().join("parameters.m1cfg");
-    std::fs::write(&config, "<Configuration/>").unwrap();
     let store = ProjectStore::new();
+    store.load_from(&temp.path().join("Project.m1prj")).unwrap();
+    let initial = store.snapshot().unwrap();
+    let spec = request(params.clone()).run.unwrap();
+    std::fs::write(&config, "<Configuration/>").unwrap();
+    assert!(
+        CacheKey::read(&initial, &spec).is_err(),
+        "new default calibration"
+    );
     store.load_from(&temp.path().join("Project.m1prj")).unwrap();
     let project = store.snapshot().unwrap();
     assert_eq!(project.m1cfg_path.as_ref(), Some(&config));

@@ -73,6 +73,12 @@ impl CacheKey {
                 "The calibration must be an .m1cfg file.",
             ));
         }
+        // A new file or project boundary need not change any existing stamp.
+        // Check membership on cache hits and again after building a fresh run.
+        let use_project_config = spec.config.is_none() && !spec.skip_project_config;
+        if !project.source_membership_matches_disk(use_project_config) {
+            return Err(Error::content_modified());
+        }
         let mut files = Vec::new();
         for path in [&project.m1prj_path, &input]
             .into_iter()
