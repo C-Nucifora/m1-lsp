@@ -1,13 +1,15 @@
 //! Hover and inline hints share a trace when evaluation is enabled.
 //! A request can claim warnings and refresh hints only while its document,
 //! configuration and trace are still current.
+use m1_typecheck::Project;
+use std::sync::Arc;
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
 
 use super::Backend;
 use crate::eval::EvalConfig;
 use crate::features::{hover, inlay};
-use crate::project_store::EvalSnapshot;
+use crate::project_store::{EvalSnapshot, belongs_to_project};
 
 impl Backend {
     pub(super) async fn hover_impl(&self, params: HoverParams) -> Result<Option<Hover>> {
@@ -22,26 +24,13 @@ impl Backend {
         let byte = doc.byte(tdp.position);
         let cst = doc.parse();
 
-        // The evaluator reads saved scripts. Unsaved code keeps ordinary
-        // symbol information without values calculated from the old file.
-        if !eval_cfg.enabled || !self.buffer_matches_disk(&tdp.text_document.uri, &doc.text) {
-            return Ok(self.store.with_project(|p| {
-                hover::hover(
-                    cst.root(),
-                    byte,
-                    p.map(|lp| lp.project.as_ref()),
-                    doc.file_name.as_deref(),
-                    &doc.line_index,
-                    doc.enc,
-                )
-            }));
-        }
-
-        let snapshot = self.eval_for_script(&tdp.text_document.uri, &eval_cfg);
+        let uri = &tdp.text_document.uri;
+        let snapshot = self.eval_for_script(uri, &doc.text, &eval_cfg);
+        let project = self.script_project(uri, snapshot.as_ref());
         let result = hover::hover_with_eval(
             cst.root(),
             byte,
-            snapshot.as_ref().map(|run| run.loaded.project.as_ref()),
+            project.as_deref(),
             doc.file_name.as_deref(),
             &doc.line_index,
             doc.enc,
@@ -53,14 +42,8 @@ impl Backend {
             }),
         );
         if let Some(run) = snapshot {
-            self.finish_eval(
-                &tdp.text_document.uri,
-                doc.revision,
-                environment,
-                &eval_cfg,
-                &run,
-            )
-            .await?;
+            self.finish_eval(uri, doc.revision, environment, &eval_cfg, &run)
+                .await?;
         }
         Ok(result)
     }
@@ -77,30 +60,19 @@ impl Backend {
         let eval_cfg = self.eval_config.read().unwrap().clone();
         drop(state);
         let cst = doc.parse();
-        if !eval_cfg.enabled
-            || !eval_cfg.inlay_values
-            || !self.buffer_matches_disk(&params.text_document.uri, &doc.text)
-        {
-            let hints = self.store.with_project(|p| {
-                inlay::inlay_hints(
-                    cst.root(),
-                    params.range,
-                    &doc.line_index,
-                    doc.enc,
-                    p.map(|lp| lp.project.as_ref()),
-                    doc.file_name.as_deref(),
-                )
-            });
-            return Ok(Some(hints));
-        }
-
-        let snapshot = self.eval_for_script(&params.text_document.uri, &eval_cfg);
+        let uri = &params.text_document.uri;
+        let snapshot = if eval_cfg.inlay_values {
+            self.eval_for_script(uri, &doc.text, &eval_cfg)
+        } else {
+            None
+        };
+        let project = self.script_project(uri, snapshot.as_ref());
         let hints = inlay::inlay_hints_with_eval(
             cst.root(),
             params.range,
             &doc.line_index,
             doc.enc,
-            snapshot.as_ref().map(|run| run.loaded.project.as_ref()),
+            project.as_deref(),
             doc.file_name.as_deref(),
             snapshot.as_ref().map(|run| inlay::EvalInlayContext {
                 trace: &run.trace,
@@ -109,19 +81,35 @@ impl Backend {
             }),
         );
         if let Some(run) = snapshot {
-            self.finish_eval(
-                &params.text_document.uri,
-                doc.revision,
-                environment,
-                &eval_cfg,
-                &run,
-            )
-            .await?;
+            self.finish_eval(uri, doc.revision, environment, &eval_cfg, &run)
+                .await?;
         }
         Ok(Some(hints))
     }
 
-    fn eval_for_script(&self, uri: &Url, config: &EvalConfig) -> Option<EvalSnapshot> {
+    /// Values must use the same model as their trace. A new script can belong
+    /// to this project before the watcher adds it to the evaluator's file list.
+    fn script_project(&self, uri: &Url, snapshot: Option<&EvalSnapshot>) -> Option<Arc<Project>> {
+        if let Some(run) = snapshot {
+            return Some(run.loaded.project.clone());
+        }
+        let path = uri.to_file_path().ok();
+        self.store.with_project(|project| {
+            project
+                .filter(|lp| {
+                    path.as_ref()
+                        .is_none_or(|p| belongs_to_project(&lp.root, p))
+                })
+                .map(|lp| lp.project.clone())
+        })
+    }
+
+    fn eval_for_script(&self, uri: &Url, text: &str, config: &EvalConfig) -> Option<EvalSnapshot> {
+        // The evaluator reads saved scripts. Unsaved code keeps ordinary
+        // symbol information without values calculated from the old file.
+        if !config.enabled || !self.buffer_matches_disk(uri, text) {
+            return None;
+        }
         let path = uri.to_file_path().ok()?;
         // A cache miss can require a whole-project run.
         tokio::task::block_in_place(|| {
