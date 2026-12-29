@@ -58,6 +58,53 @@ Run with no arguments to start the server over stdio (how editors launch it).
 for how that file is shared across the toolchain. A minimal hand-rolled
 Neovim setup (no plugin) lives in [`editors/nvim/`](editors/nvim/).
 
+## Inspect a simulation tick
+
+To see channel values on hover, enable evaluation and select an
+[m1-eval scenario](https://github.com/C-Nucifora/m1-eval/blob/main/docs/cli.md).
+For example, an LSP client can send the following as `initializationOptions`.
+The same settings go in `params.settings` on `workspace/didChangeConfiguration`.
+Include any other editor settings you want to keep.
+
+```json
+{
+  "eval": {
+    "enabled": true,
+    "scenario": "scenarios/bench.toml",
+    "tick": 2,
+    "inlay_values": true
+  }
+}
+```
+
+At 100 Hz, tick 2 is 20 ms into the run. Hover shows the channel's value
+and time. Set `inlay_values` to `false` to hide inline values while keeping
+hover. Both evaluation and inline values default to off.
+
+- Use an integer starting at 0 to inspect the same tick across channels.
+  A channel stays blank until its first write. For an out-of-range tick,
+  the server warns with the available range and hides values.
+- `"first"` and `"last"` select each channel's first or last recorded
+  sample. The default is `"last"`. Only these named selectors support
+  expression values. Calls have no recorded tick IDs, so expression hovers
+  omit the time.
+- Replace `scenario` with `"log": "logs/run.csv"` to inspect logged
+  channels. Paths are relative to the directory containing `Project.m1prj`
+  or absolute. A TOML or JSON scenario takes precedence over a log.
+- With neither file selected, the server labels its experimental offline
+  defaults. If a selected file fails, the server warns and shows no values.
+  Save edits before inspecting a run. Evaluation uses files on disk and
+  hides values in a script with unsaved changes. Each project owns its
+  scripts, including when one project is nested inside another.
+
+Clients can check `capabilities.experimental.m1EvalTick` in the initialize
+result before sending an integer. Older servers accept the named selectors.
+Changing only the tick or inline display reuses the trace and requests an
+inlay refresh when supported. The next hover or inlay request checks the
+source file's size and modification time. A change rebuilds the trace
+and refreshes visible inlays. Resend the same configuration to force a
+reload if an edit preserved both.
+
 ## Development
 
 `m1-lsp` depends on every other crate in the toolchain (via versioned git-tag

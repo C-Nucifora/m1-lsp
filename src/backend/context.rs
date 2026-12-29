@@ -72,17 +72,9 @@ impl Backend {
     }
 
     /// Whether the open buffer at `uri` is byte-for-byte the file currently on
-    /// disk — the gate for expression-level hover (E5).
-    ///
-    /// [`m1_eval::Trace::exprs`] is keyed by `(script_name, byte_offset)`, and those
-    /// offsets are the evaluator's view of the **saved** script (the project is
-    /// loaded from disk). An unsaved edit shifts the buffer's offsets relative to
-    /// the saved file, so an expr lookup keyed on a buffer offset would mis-key; we
-    /// only allow it when buffer == disk. Channel hover (E4) is path-keyed and never
-    /// depends on this. The disk read uses the same tolerant (UTF-8 → Windows-1252)
-    /// decode the project loader uses, so a Windows-1252 script compares correctly.
-    /// A missing/unreadable file or a non-file URI conservatively returns `false`
-    /// (expr-hover off rather than risk drifted offsets).
+    /// disk. Unsaved edits can change both the channel calculation and the
+    /// expression offsets. Only show evaluated values on matching text.
+    /// The disk read uses the same UTF-8 or Windows-1252 decode as the loader.
     pub(super) fn buffer_matches_disk(&self, uri: &Url, buffer_text: &str) -> bool {
         let Ok(path) = uri.to_file_path() else {
             return false;

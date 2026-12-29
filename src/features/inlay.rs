@@ -4,7 +4,7 @@
 use crate::eval::Trace;
 use crate::eval::config::TickPolicy;
 use crate::eval::engine::Provenance;
-use crate::eval::render::value_markdown;
+use crate::eval::render::{sample, value_markdown};
 use crate::features::hover::value_type_str;
 use crate::features::locate::local_decl_type;
 use crate::line_index::{LineIndex, PositionEncoding};
@@ -159,14 +159,7 @@ fn collect_value_hints(
         let Some(column) = ctx.trace.channels.get(&sym.path) else {
             return;
         };
-        // Columns are aligned to the *end* of the shared time axis; pick the
-        // tick the policy asks for (the default last tick is a settled run's
-        // converged value). An empty column yields no hint.
-        let value = match ctx.tick {
-            TickPolicy::First => column.first(),
-            TickPolicy::Last => column.last(),
-        };
-        let Some(value) = value else {
+        let Some((value, index)) = sample(column, ctx.trace.time.len(), ctx.tick) else {
             return;
         };
         let position = li.position(n.byte_range().end, enc);
@@ -182,12 +175,15 @@ fn collect_value_hints(
         } else {
             format!("= {rendered}")
         };
-        let tooltip = offline.then(|| {
-            tower_lsp::lsp_types::InlayHintTooltip::String(
-                "experimental offline default — no scenario or log configured; \
-                 this is the evaluator's default world, not a measured value"
-                    .to_string(),
-            )
+        let tooltip = ctx.trace.time.get(index).map(|time| {
+            let mut note = format!("Tick {index} at t={time}s");
+            if offline {
+                note.push_str(". Experimental offline default. No scenario or log configured.");
+            }
+            if ctx.trace.is_external(&sym.path) {
+                note.push_str(" External input used during this run.");
+            }
+            tower_lsp::lsp_types::InlayHintTooltip::String(note)
         });
         out.push(InlayHint {
             position,

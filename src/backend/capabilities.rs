@@ -113,6 +113,8 @@ pub(super) fn server_capabilities(encoding: PositionEncodingKind) -> ServerCapab
             work_done_progress_options: Default::default(),
         }),
         inlay_hint_provider: Some(OneOf::Left(true)),
+        // Older builds only accept the named first and last selectors.
+        experimental: Some(serde_json::json!({ "m1EvalTick": true })),
         // Pull diagnostics (#140): answer `textDocument/diagnostic` and
         // `workspace/diagnostic` so pull-capable clients (Neovim's
         // vim.diagnostic, Helix) and unopened files get full coverage,

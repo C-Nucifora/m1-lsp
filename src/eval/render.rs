@@ -93,7 +93,8 @@ pub fn eval_hover_fragment(
     tick: TickPolicy,
 ) -> Option<String> {
     let column = trace.channels.get(path)?;
-    let mut frag = column_fragment(column, trace, provenance, tick)?;
+    let (value, index) = sample(column, trace.time.len(), tick)?;
+    let mut frag = value_fragment(value, trace, provenance, Some((index, tick)));
     // `(externally driven)` is a *channel* property — an externally-fed input vs.
     // a computed output — so it only applies to a channel fragment, not an
     // expression one. Both honesty suffixes can apply at once.
@@ -107,19 +108,10 @@ pub fn eval_hover_fragment(
 /// `(file_name, byte_offset)`, or `None` when [`Trace::exprs`] holds no column for
 /// that site.
 ///
-/// [`Trace::exprs`] is *sparse*: the offline-default / scenario run only records the
-/// expressions its sink evaluated, so a hovered sub-expression the run never visited
-/// simply yields `None` — no value line, honest rather than an error. The rendered
-/// fragment is identical to [`eval_hover_fragment`]'s (`value: \`50\` (@ t=…)` plus
-/// the `(experimental offline default — no scenario)` suffix for [`Provenance::OfflineDefault`]),
-/// minus the channel-only `(externally driven)` suffix, which does not apply to an
-/// expression value.
-///
-/// Caller's responsibility (a known limitation documented in the eval plan, E5): the
-/// `byte_offset` keys are the evaluator's view of the **saved** script, so the caller
-/// must only consult this when the open buffer is unmodified-since-load — an edited
-/// buffer drifts the offsets and would mis-key. Channel hover ([`eval_hover_fragment`])
-/// is path-keyed and unaffected.
+/// The evaluator records calls in execution order without tick IDs. A site
+/// can run twice on one tick and skip the next, so even matching lengths
+/// cannot establish a timestamp. Only named selections have a known value.
+/// Use the saved script to match the evaluator's byte offsets.
 pub fn eval_expr_fragment(
     file_name: &str,
     byte_offset: usize,
@@ -128,37 +120,42 @@ pub fn eval_expr_fragment(
     tick: TickPolicy,
 ) -> Option<String> {
     let column = trace.exprs.get(&(file_name.to_string(), byte_offset))?;
-    column_fragment(column, trace, provenance, tick)
+    let value = match tick {
+        TickPolicy::First => column.first()?,
+        TickPolicy::Last => column.last()?,
+        TickPolicy::Index(_) => return None,
+    };
+    Some(value_fragment(value, trace, provenance, None))
 }
 
-/// Format a single trace value column (channel or expression) into the shared
-/// `value: \`…\` (@ t=…s)` fragment plus the offline-default honesty suffix. Returns
-/// `None` for an empty column (a key present but with no recorded ticks). The
-/// channel-only `(externally driven)` suffix is appended by the caller, since it is
-/// keyed on the channel path the column came from.
-fn column_fragment(
-    column: &[Value],
+/// Channel columns are dense from the first write through the end of the
+/// run. Both evaluator runners fill held samples after every tick. A late
+/// first write leaves the leading ticks empty, never backfilled.
+pub(crate) fn sample(column: &[Value], ticks: usize, tick: TickPolicy) -> Option<(&Value, usize)> {
+    match tick {
+        TickPolicy::First => Some((column.first()?, ticks.saturating_sub(column.len()))),
+        TickPolicy::Last => Some((column.last()?, ticks.saturating_sub(1))),
+        TickPolicy::Index(index) => {
+            let first = ticks.checked_sub(column.len())?;
+            Some((column.get(index.checked_sub(first)?)?, index))
+        }
+    }
+}
+
+fn value_fragment(
+    value: &Value,
     trace: &Trace,
     provenance: &Provenance,
-    tick: TickPolicy,
-) -> Option<String> {
-    if column.is_empty() {
-        return None;
-    }
-    // Columns are aligned to the *end* of the shared time axis (a column first seen
-    // mid-run is appended, not left-padded), so the column's last entry is the last
-    // tick and its first entry sits `time.len() - column.len()` in.
-    let (value, time_idx) = match tick {
-        TickPolicy::First => (&column[0], trace.time.len().saturating_sub(column.len())),
-        TickPolicy::Last => (
-            column.last().expect("non-empty column"),
-            trace.time.len().saturating_sub(1),
-        ),
-    };
-
+    position: Option<(usize, TickPolicy)>,
+) -> String {
     let mut frag = format!("\n\nvalue: `{}`", value_markdown(value));
-    if let Some(t) = trace.time.get(time_idx) {
+    if let Some((time_idx, tick)) = position
+        && let Some(t) = trace.time.get(time_idx)
+    {
         frag.push_str(&format!(" (@ t={}s)", fmt_f64(*t)));
+        if let TickPolicy::Index(index) = tick {
+            frag.push_str(&format!(" (tick {index})"));
+        }
     }
     if *provenance == Provenance::OfflineDefault {
         // Conspicuous, honest labelling: this number is experimental — it came
@@ -174,7 +171,7 @@ fn column_fragment(
             ));
         }
     }
-    Some(frag)
+    frag
 }
 
 #[cfg(test)]
@@ -375,23 +372,47 @@ mod tests {
         assert!(frag.contains("(@ t=0s)"), "first tick time: {frag}");
     }
 
+    #[test]
+    fn numeric_ticks_do_not_backfill_a_late_channel() {
+        let mut trace = Trace::new();
+        let channel = "Root.Demo.Output";
+        trace.push_tick(0.0);
+        trace.push_tick(0.01);
+        trace.record_channel(channel, Value::m1_integer(12));
+        trace.push_tick(0.02);
+        trace.record_channel(channel, Value::m1_integer(17));
+        let source = Provenance::Scenario("bench.toml".into());
+        let hover = |tick| eval_hover_fragment(channel, &trace, &source, tick);
+        assert!(hover(TickPolicy::Index(0)).is_none());
+        assert!(hover(TickPolicy::First).unwrap().contains("@ t=0.01s"));
+        assert!(
+            hover(TickPolicy::Index(1))
+                .unwrap()
+                .contains("`12` (@ t=0.01s) (tick 1)")
+        );
+        assert!(
+            hover(TickPolicy::Index(2))
+                .unwrap()
+                .contains("`17` (@ t=0.02s) (tick 2)")
+        );
+        assert!(hover(TickPolicy::Index(3)).is_none());
+    }
+
     // ---- eval_expr_fragment (E5) ----
 
     #[test]
-    fn present_expr_site_renders_value_and_time() {
+    fn expression_occurrences_do_not_claim_tick_times() {
         let tr = trace_with_expr("demo.m1scr", 42, vec![Value::m1_integer(7); 3]);
-        let frag = eval_expr_fragment(
-            "demo.m1scr",
-            42,
-            &tr,
-            &Provenance::Scenario(PathBuf::from("s.toml")),
-            TickPolicy::Last,
-        )
-        .expect("a recorded (script, offset) yields a fragment");
-        assert!(frag.contains("value: `7`"), "got: {frag}");
-        // Last tick of a 3-tick run at 0.01s spacing is t=0.02s.
-        assert!(frag.contains("(@ t=0.02s)"), "got: {frag}");
-        assert!(frag.starts_with("\n\n"), "got: {frag:?}");
+        let source = Provenance::Scenario("s.toml".into());
+        let hover = |tick| eval_expr_fragment("demo.m1scr", 42, &tr, &source, tick);
+        for tick in [TickPolicy::First, TickPolicy::Last] {
+            let frag = hover(tick).expect("a recorded (script, offset) yields a fragment");
+            assert!(frag.contains("value: `7`"), "got: {frag}");
+            assert!(!frag.contains("@ t="), "expression time is unknown: {frag}");
+            assert!(frag.starts_with("\n\n"), "got: {frag:?}");
+        }
+        // Even one sample per tick on average cannot prove when a site ran.
+        assert!(hover(TickPolicy::Index(1)).is_none());
     }
 
     #[test]

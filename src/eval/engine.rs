@@ -30,51 +30,41 @@
 //!    inputs, Tier-3 stubs). Provenance: [`Provenance::OfflineDefault`]. The hover
 //!    text must say so — an offline-default number is never presented as measured.
 //!
-//! ## Fail-loud, never crash
-//!
-//! A bad scenario (unparsable / wrong extension), a missing or unreadable log, or
-//! a `.ld` log without the `ld` feature is a *fail-loud* condition: the evaluator
-//! returns an [`m1_eval::EvalError`] rather than guessing. [`evaluate`] captures it
-//! as a one-line **issue** (for the backend to surface once via `window/logMessage`)
-//! and **falls back to the offline default**, so hover still works. It never
-//! propagates the error and never panics — a misconfigured scenario degrades the
-//! feature, it does not break the handler.
+//! A failed source produces an empty trace and a warning. Ordinary hover
+//! and type hints still work. Only an unconfigured run uses offline defaults.
 
 use crate::eval::config::EvalConfig;
-use crate::eval::{Engine, RunMode, Scenario, Trace};
+use crate::eval::{Engine, EvalError, RunMode, Scenario, Trace};
 use crate::project_store::LoadedProject;
 use std::path::{Path, PathBuf};
 
-/// Where an evaluated [`Trace`] came from, carried so downstream rendering can be
-/// honest. A value sourced from a [`Provenance::Scenario`] or [`Provenance::Log`]
-/// reflects a configured run; a [`Provenance::OfflineDefault`] value is the
-/// evaluator's default world (no scenario/log) and must be labelled as such.
+/// The requested source for an evaluation, even if the run fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Provenance {
-    /// The trace came from a configured scenario file at this path.
     Scenario(PathBuf),
-    /// The trace came from a configured counterfactual log at this path.
     Log(PathBuf),
-    /// No scenario/log was configured (or the configured source failed and we
-    /// fell back): a synthesised whole-project run in the offline-default world.
+    /// No file was configured. The server builds a whole-project scenario.
     OfflineDefault,
 }
 
-/// The outcome of a single evaluation run: the trace, where it came from, and any
-/// human-readable issues to surface once via `window/logMessage`.
-///
-/// [`Self::issues`] is empty on a clean run. It carries exactly one line when a
-/// configured scenario/log failed loud and we fell back to the offline default —
-/// the backend logs it once (not per hover), and hover still works against the
-/// fallback trace.
+impl Provenance {
+    pub(crate) fn resolve(root: &Path, cfg: &EvalConfig) -> Self {
+        if let Some(path) = &cfg.scenario {
+            Self::Scenario(root.join(path))
+        } else if let Some(path) = &cfg.log {
+            Self::Log(root.join(path))
+        } else {
+            Self::OfflineDefault
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EvalOutcome {
-    /// The single cached trace this run produced.
+    /// A failed run leaves this trace empty so no values reach the editor.
     pub trace: Trace,
-    /// Where [`Self::trace`] came from, for honest rendering.
     pub provenance: Provenance,
-    /// Fail-loud notices (e.g. "scenario failed to parse; using offline default").
-    /// Empty on a clean run; one line on a fallback.
+    /// The backend shows each issue once when it builds the trace.
     pub issues: Vec<String>,
 }
 
@@ -87,72 +77,75 @@ pub struct EvalOutcome {
 const OFFLINE_MIN_DURATION_S: f64 = 0.03;
 const OFFLINE_MAX_DURATION_S: f64 = 2.0;
 
-/// Build an engine for `lp` and run it once, resolving the value source in the
-/// precedence order documented on this module. Never fails: a configured
-/// scenario/log that errors is captured as an issue and the run falls back to the
-/// offline default, so the returned [`EvalOutcome`] always carries a usable trace.
-///
-/// The engine is built from exactly the two paths [`LoadedProject`] already
-/// carries — `lp.m1prj_path` and `lp.m1cfg_path` — so no path discovery is
-/// duplicated here. Relative scenario/log paths in [`EvalConfig`] are resolved
-/// against the project root (`lp.root`).
+/// Evaluate one source. Resolve relative paths against the directory
+/// containing `Project.m1prj`.
 pub fn evaluate(lp: &LoadedProject, cfg: &EvalConfig) -> EvalOutcome {
-    // Resolve a configured source first; on any fail-loud error, record the issue
-    // and drop through to the offline default so hover still works.
-    if let Some(rel) = cfg.scenario.as_ref() {
-        let path = resolve_under_root(&lp.root, rel);
-        match run_scenario_file(lp, &path) {
-            Ok(trace) => {
-                return EvalOutcome {
-                    trace,
-                    provenance: Provenance::Scenario(path),
-                    issues: Vec::new(),
-                };
-            }
-            Err(issue) => return offline_fallback(lp, vec![issue]),
-        }
+    let provenance = Provenance::resolve(&lp.root, cfg);
+    let result = match &provenance {
+        Provenance::Scenario(path) => run_scenario_file(lp, path),
+        Provenance::Log(path) => run_log_counterfactual(lp, path, &[]),
+        Provenance::OfflineDefault => load_engine(lp).and_then(|engine| {
+            engine
+                .run(&offline_scenario(lp))
+                .map_err(|e| failure("Offline run", &e))
+        }),
+    };
+    let (trace, issues) = match result {
+        Ok(trace) if trace.time.is_empty() => (trace, vec!["The trace has no ticks.".into()]),
+        Ok(trace) => (trace, Vec::new()),
+        Err(issue) => (Trace::new(), vec![issue]),
+    };
+    EvalOutcome {
+        trace,
+        provenance,
+        issues,
     }
-
-    if let Some(rel) = cfg.log.as_ref() {
-        let path = resolve_under_root(&lp.root, rel);
-        // No override field exists on `EvalConfig` yet (E1); the counterfactual
-        // therefore runs with no overrides. With an empty override set the
-        // downstream cone is empty and the run is the evaluator's no-op replay —
-        // the logged ground truth reproduced verbatim as a `Provenance::Log` trace.
-        match run_log_counterfactual(lp, &path, &[]) {
-            Ok(trace) => {
-                return EvalOutcome {
-                    trace,
-                    provenance: Provenance::Log(path),
-                    issues: Vec::new(),
-                };
-            }
-            Err(issue) => return offline_fallback(lp, vec![issue]),
-        }
-    }
-
-    offline_fallback(lp, Vec::new())
 }
 
-/// Resolve a configured (possibly relative) scenario/log path against the project
-/// root. An absolute configured path is used verbatim; a relative one is joined
-/// onto `root` so `m1.eval.scenario = "scenarios/idle.toml"` lands inside the
-/// workspace.
-fn resolve_under_root(root: &Path, configured: &Path) -> PathBuf {
-    if configured.is_absolute() {
-        configured.to_path_buf()
+// Evaluator messages can contain complete source lines, paths and telemetry
+// values. Window notifications may be logged by the client. Only pass along
+// known categories and numeric positions.
+fn failure(action: &str, error: &EvalError) -> String {
+    let cause = match error.root_cause() {
+        EvalError::UnsupportedBuiltin { .. } | EvalError::UnsupportedBuiltinBehavior { .. } => {
+            "unsupported builtin"
+        }
+        EvalError::UnsupportedConstruct { .. } => "unsupported construct",
+        EvalError::UnresolvedSymbol { .. } => "unresolved symbol",
+        EvalError::MissingCalibration { .. } => "missing calibration",
+        EvalError::TypeError { .. } => "type error",
+        EvalError::MissingInput { .. } => "missing input",
+        EvalError::MissingHardwareMetadata { .. } => "missing hardware metadata",
+        EvalError::BadCall { .. } => "invalid call",
+        EvalError::InScript { .. } => "script error",
+    };
+    format!("{action} failed ({cause}).")
+}
+
+// m1-eval flattens parser errors into a string. Accept only a known location
+// format. Never copy the parser's explanatory text or source excerpt.
+fn scenario_position(error: &EvalError) -> Option<(usize, usize)> {
+    let EvalError::UnsupportedConstruct { kind, .. } = error else {
+        return None;
+    };
+    let (line, column) = if let Some(location) =
+        kind.strip_prefix("scenario TOML parse error: TOML parse error at line ")
+    {
+        location.lines().next()?.split_once(", column ")?
     } else {
-        root.join(configured)
-    }
+        kind.strip_prefix("scenario JSON parse error: ")?
+            .rsplit_once(" at line ")?
+            .1
+            .split_once(" column ")?
+    };
+    Some((line.parse().ok()?, column.parse().ok()?))
 }
 
-/// Load the engine and run a configured scenario file, dispatching on extension
-/// (`.toml` / `.json`; anything else is a fail-loud error). The scenario text is
-/// read from disk; a read or parse failure is returned as a one-line issue.
+/// Load and run a configured TOML or JSON scenario.
 fn run_scenario_file(lp: &LoadedProject, path: &Path) -> Result<Trace, String> {
     let engine = load_engine(lp)?;
     let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("eval scenario {} unreadable: {e}", path.display()))?;
+        .map_err(|_| "The scenario file is unreadable. Check its path and encoding.".to_string())?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -160,18 +153,43 @@ fn run_scenario_file(lp: &LoadedProject, path: &Path) -> Result<Trace, String> {
     let scenario = match ext.as_deref() {
         Some("toml") => Scenario::from_toml_str(&text),
         Some("json") => Scenario::from_json_str(&text),
-        other => {
-            let found = other.unwrap_or("(none)");
-            return Err(format!(
-                "eval scenario {} has unsupported extension `.{found}` (expected `.toml` or `.json`)",
-                path.display()
-            ));
-        }
+        _ => return Err("The scenario has an unsupported extension. Choose TOML or JSON.".into()),
     }
-    .map_err(|e| format!("eval scenario {} failed to parse: {e}", path.display()))?;
+    .map_err(|error| match scenario_position(&error) {
+        Some((line, column)) => {
+            format!("The scenario failed to parse at line {line}, column {column}.")
+        }
+        None => "The scenario failed to parse. Check the format and field values.".into(),
+    })?;
     engine
         .run(&scenario)
-        .map_err(|e| format!("eval scenario {} failed to run: {e}", path.display()))
+        .map_err(|e| failure("The scenario run", &e))
+}
+
+fn log_error(error: EvalError) -> String {
+    let detail = match &error {
+        EvalError::MissingInput { .. } => {
+            return "The log file is unreadable. Check its path.".into();
+        }
+        EvalError::UnsupportedConstruct { kind, .. } if kind.starts_with("binary `.ld`") => {
+            return "This build lacks the ld feature. Choose a CSV log.".into();
+        }
+        EvalError::UnsupportedConstruct { kind, .. } if kind.starts_with("log file extension") => {
+            return "The log has an unsupported extension. Choose a CSV log.".into();
+        }
+        EvalError::TypeError { detail } | EvalError::UnsupportedConstruct { kind: detail, .. } => {
+            detail
+        }
+        _ => return failure("Loading the log", &error),
+    };
+    if let Some(row) = detail
+        .strip_prefix("CSV row ")
+        .and_then(|s| s.split_once(' '))
+        .and_then(|(n, _)| n.parse::<usize>().ok())
+    {
+        return format!("The log has invalid CSV data at row {row}.");
+    }
+    "The log failed to parse. Check the header and numeric data.".into()
 }
 
 /// Load the engine, attach a configured log, apply any channel overrides, and
@@ -186,54 +204,23 @@ fn run_log_counterfactual(
     overrides: &[String],
 ) -> Result<Trace, String> {
     let mut engine = load_engine(lp)?;
-    engine
-        .load_log(path)
-        .map_err(|e| format!("eval log {} failed to load: {e}", path.display()))?;
+    engine.load_log(path).map_err(log_error)?;
     for spec in overrides {
         engine
             .override_channel(spec)
-            .map_err(|e| format!("eval override `{spec}` rejected: {e}"))?;
+            .map_err(|e| failure("Applying the override", &e))?;
     }
     engine
         .run_counterfactual_diff()
         .map(|cf| cf.trace)
-        .map_err(|e| format!("eval log {} counterfactual failed: {e}", path.display()))
+        .map_err(|e| failure("Replaying the log", &e))
 }
 
 /// Build an [`Engine`] from the project's `.m1prj` (+ optional `.m1cfg`). The two
 /// paths come straight off [`LoadedProject`]; a load failure is a one-line issue.
 fn load_engine(lp: &LoadedProject) -> Result<Engine, String> {
-    Engine::load(&lp.m1prj_path, lp.m1cfg_path.as_deref()).map_err(|e| {
-        format!(
-            "eval engine load failed for {}: {e}",
-            lp.m1prj_path.display()
-        )
-    })
-}
-
-/// Run the synthesised offline-default scenario: a [`RunMode::WholeProject`] run
-/// with no inputs over a short bounded grid. Returns the trace tagged
-/// [`Provenance::OfflineDefault`], carrying any `issues` accumulated from a failed
-/// configured source. If even the offline-default run fails (a genuinely broken
-/// project), an empty trace is returned with an extra issue line — hover then
-/// simply shows no value, never a crash.
-fn offline_fallback(lp: &LoadedProject, mut issues: Vec<String>) -> EvalOutcome {
-    let trace = match load_engine(lp).and_then(|engine| {
-        engine
-            .run(&offline_scenario(lp))
-            .map_err(|e| format!("offline-default run failed: {e}"))
-    }) {
-        Ok(trace) => trace,
-        Err(issue) => {
-            issues.push(issue);
-            Trace::new()
-        }
-    };
-    EvalOutcome {
-        trace,
-        provenance: Provenance::OfflineDefault,
-        issues,
-    }
+    Engine::load(&lp.m1prj_path, lp.m1cfg_path.as_deref())
+        .map_err(|e| failure("Loading the project for evaluation", &e))
 }
 
 /// The synthesised offline-default scenario: run every scheduled function at its
@@ -246,9 +233,8 @@ fn offline_fallback(lp: &LoadedProject, mut issues: Vec<String>) -> EvalOutcome 
 /// 500 Hz project is scheduled exactly — the old hardcoded 100 Hz base is
 /// rejected outright by m1-eval ≥ 0.3.0 for such projects. The duration gives
 /// the slowest rate two full cycles (bounded). `allow_default_inputs` is the
-/// evaluator's explicit opt-in for this offline world — the whole point of the
-/// fallback — and every substituted input is reported on the trace and
-/// surfaced in the rendered provenance.
+/// evaluator's explicit opt-in for this offline world. The trace records
+/// every substituted input. Hover shows the count.
 fn offline_scenario(lp: &LoadedProject) -> Scenario {
     let slowest = lp
         .project
@@ -426,16 +412,14 @@ mod tests {
         with_mini(|lp| {
             let out = evaluate(lp, &cfg);
             assert_eq!(out.provenance, Provenance::OfflineDefault);
-            assert!(out.issues.is_empty(), "clean fallback: {:?}", out.issues);
-            // The offline default produces a (possibly empty) usable trace; the run
-            // succeeded, which is all E2 asserts (rendering honesty is E4).
+            assert!(out.issues.is_empty(), "offline run: {:?}", out.issues);
+            assert!(!out.trace.time.is_empty());
         });
     }
 
-    /// A scenario path that does not exist fails loud: the error is captured as one
-    /// issue line and the run falls back to the offline default.
+    /// A missing source must never show values from another run.
     #[test]
-    fn missing_scenario_falls_back_with_issue() {
+    fn missing_scenario_reports_issue_without_values() {
         let cfg = EvalConfig {
             enabled: true,
             scenario: Some(PathBuf::from("/no/such/scenario.toml")),
@@ -443,11 +427,8 @@ mod tests {
         };
         with_mini(|lp| {
             let out = evaluate(lp, &cfg);
-            assert_eq!(
-                out.provenance,
-                Provenance::OfflineDefault,
-                "a missing scenario falls back to the offline default"
-            );
+            assert!(matches!(out.provenance, Provenance::Scenario(_)));
+            assert!(out.trace.time.is_empty() && out.trace.channels.is_empty());
             assert_eq!(
                 out.issues.len(),
                 1,
@@ -462,32 +443,57 @@ mod tests {
         });
     }
 
-    /// An unparsable scenario (valid path, garbage TOML) fails loud and falls back.
     #[test]
-    fn unparsable_scenario_falls_back_with_issue() {
+    fn source_warnings_omit_paths_and_input_text() {
         let tmp = tempfile::tempdir().unwrap();
-        let scenario = tmp.path().join("broken.toml");
-        std::fs::write(&scenario, "this is = = not valid toml [[[").unwrap();
-        let cfg = EvalConfig {
-            enabled: true,
-            scenario: Some(scenario),
-            ..EvalConfig::default()
-        };
+        let cases = [
+            (
+                "toml",
+                "mode = \"function\"\nprivate_value = invalid\n",
+                "at line 2, column ",
+            ),
+            (
+                "json",
+                "{\n\"mode\": \"private_value\",\n\"target\": }",
+                "at line 3, column ",
+            ),
+            (
+                "csv",
+                "time,private_value\n0,10\n0.01,private_value\n",
+                "at row 3",
+            ),
+            (
+                "toml",
+                "mode = \"function\"\ntarget = \"private_value\"\nduration_s = 0.04\nbase_rate_hz = 100.0\n",
+                "unresolved symbol",
+            ),
+        ];
         with_mini(|lp| {
-            let out = evaluate(lp, &cfg);
-            assert_eq!(out.provenance, Provenance::OfflineDefault);
-            assert_eq!(out.issues.len(), 1, "{:?}", out.issues);
-            assert!(
-                out.issues[0].contains("failed to parse"),
-                "issue names the parse failure: {:?}",
-                out.issues
-            );
+            for (ext, input, expected) in cases {
+                let path = tmp.path().join(format!("private_value.{ext}"));
+                std::fs::write(&path, input).unwrap();
+                let mut cfg = EvalConfig {
+                    enabled: true,
+                    ..EvalConfig::default()
+                };
+                if ext == "csv" {
+                    cfg.log = Some(path);
+                } else {
+                    cfg.scenario = Some(path);
+                }
+                let out = evaluate(lp, &cfg);
+                assert!(out.trace.time.is_empty() && out.trace.channels.is_empty());
+                assert_eq!(out.issues.len(), 1, "{:?}", out.issues);
+                let notice = &out.issues[0];
+                assert!(notice.contains(expected), "{notice}");
+                assert!(!notice.contains("private_value"), "{notice}");
+                assert_eq!(notice.lines().count(), 1);
+            }
         });
     }
 
-    /// A scenario with an unsupported extension fails loud before any I/O parse.
     #[test]
-    fn wrong_extension_scenario_falls_back_with_issue() {
+    fn wrong_extension_scenario_reports_issue_without_values() {
         let tmp = tempfile::tempdir().unwrap();
         let scenario = tmp.path().join("idle.yaml");
         std::fs::write(&scenario, "mode: function").unwrap();
@@ -498,7 +504,7 @@ mod tests {
         };
         with_mini(|lp| {
             let out = evaluate(lp, &cfg);
-            assert_eq!(out.provenance, Provenance::OfflineDefault);
+            assert!(out.trace.time.is_empty() && out.trace.channels.is_empty());
             assert_eq!(out.issues.len(), 1, "{:?}", out.issues);
             assert!(
                 out.issues[0].contains("unsupported extension"),
@@ -508,10 +514,8 @@ mod tests {
         });
     }
 
-    /// A `.ld` log without the `ld` feature fails loud (the engine names the
-    /// feature to rebuild with) and the run falls back to the offline default.
     #[test]
-    fn ld_log_without_feature_falls_back_with_issue() {
+    fn ld_log_without_feature_reports_issue_without_values() {
         let tmp = tempfile::tempdir().unwrap();
         let log = tmp.path().join("run.ld");
         std::fs::write(&log, b"not really a binary ld file").unwrap();
@@ -522,11 +526,8 @@ mod tests {
         };
         with_mini(|lp| {
             let out = evaluate(lp, &cfg);
-            assert_eq!(
-                out.provenance,
-                Provenance::OfflineDefault,
-                "a .ld log without the feature falls back"
-            );
+            assert!(matches!(out.provenance, Provenance::Log(_)));
+            assert!(out.trace.time.is_empty() && out.trace.channels.is_empty());
             assert_eq!(out.issues.len(), 1, "{:?}", out.issues);
             assert!(
                 out.issues[0].contains("ld") && out.issues[0].contains("feature"),
@@ -536,9 +537,8 @@ mod tests {
         });
     }
 
-    /// A missing log path fails loud and falls back with an issue.
     #[test]
-    fn missing_log_falls_back_with_issue() {
+    fn missing_log_reports_issue_without_values() {
         let cfg = EvalConfig {
             enabled: true,
             log: Some(PathBuf::from("/no/such/run.csv")),
@@ -546,7 +546,7 @@ mod tests {
         };
         with_mini(|lp| {
             let out = evaluate(lp, &cfg);
-            assert_eq!(out.provenance, Provenance::OfflineDefault);
+            assert!(out.trace.time.is_empty() && out.trace.channels.is_empty());
             assert_eq!(out.issues.len(), 1, "{:?}", out.issues);
             assert!(out.issues[0].contains("log"), "{:?}", out.issues);
         });
@@ -619,9 +619,7 @@ mod tests {
         });
     }
 
-    /// `evaluate` never returns an error path: even with both a broken scenario and
-    /// a broken log configured, the scenario (checked first) fails loud and the run
-    /// falls back to the offline default with exactly its one issue line.
+    /// A failed scenario takes precedence even when a log is configured.
     #[test]
     fn scenario_checked_before_log() {
         let cfg = EvalConfig {
@@ -632,7 +630,7 @@ mod tests {
         };
         with_mini(|lp| {
             let out = evaluate(lp, &cfg);
-            assert_eq!(out.provenance, Provenance::OfflineDefault);
+            assert!(out.trace.time.is_empty() && out.trace.channels.is_empty());
             // Only the scenario issue — the log is never reached.
             assert_eq!(out.issues.len(), 1, "{:?}", out.issues);
             assert!(out.issues[0].contains("scenario"), "{:?}", out.issues);

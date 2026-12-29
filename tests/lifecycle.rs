@@ -447,6 +447,69 @@ fn invalid_project_buffer_keeps_script_membership_current() {
 }
 
 #[test]
+fn eval_keeps_project_info_for_a_new_script_until_discovery_catches_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let xml = r#"<Project>
+        <Component Classname="BuiltIn.GroupCompound" Name="Root.Demo"/>
+        <Component Classname="BuiltIn.Channel" Name="Root.Demo.Speed"><Props Type="f32"/></Component>
+    </Project>"#;
+    std::fs::write(root.join("Project.m1prj"), xml).unwrap();
+    let uri = |p: &std::path::Path| tower_lsp::lsp_types::Url::from_file_path(p).unwrap();
+    let mut client = Client::new(json!({"textDocument":{"diagnostic":{}}}));
+    client.open(uri(&root.join("Main.m1scr")).as_str(), "");
+    client.notify(
+        "workspace/didChangeConfiguration",
+        json!({"settings":{"eval":{"enabled":true,"inlay_values":true}}}),
+    );
+    // Complete discovery before creating the file. No watcher event follows.
+    let symbols = client.request("workspace/symbol", json!({"query":"Speed"}));
+    assert_eq!(symbols["result"][0]["name"], "Root.Demo.Speed", "{symbols}");
+
+    let folder = root.join("Scripts");
+    std::fs::create_dir(&folder).unwrap();
+    let script = folder.join("New.m1scr");
+    let text = "local speed = Demo.Speed;\n";
+    std::fs::write(&script, text).unwrap();
+    let file = uri(&script);
+    client.open(file.as_str(), text);
+    let inspect = |client: &mut Client| {
+        let hover = client.request(
+            "textDocument/hover",
+            json!({"textDocument":{"uri":file},"position":{"line":0,"character":20}}),
+        );
+        let hints = client.request(
+            "textDocument/inlayHint",
+            json!({"textDocument":{"uri":file},"range":{
+                "start":{"line":0,"character":0},"end":{"line":1,"character":0}
+            }}),
+        );
+        assert!(hover.get("error").is_none() && hints.get("error").is_none());
+        (hover["result"].clone(), hints["result"].clone())
+    };
+    let (hover, hints) = inspect(&mut client);
+    let markdown = hover["contents"]["value"].as_str().unwrap_or_default();
+    assert!(
+        markdown.contains("channel") && !markdown.contains("value:"),
+        "{hover} {hints}"
+    );
+    assert_eq!(hints[0]["label"], ": Float", "{hints}");
+    assert_eq!(hints.as_array().unwrap().len(), 1, "{hints}");
+
+    // An undiscovered nested project must not inherit the parent model.
+    std::fs::write(folder.join("Project.m1prj"), xml).unwrap();
+    let (hover, hints) = inspect(&mut client);
+    assert!(
+        !hover["contents"]["value"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("channel"),
+        "{hover}"
+    );
+    assert!(hints.is_null() || hints == json!([]), "{hints}");
+}
+
+#[test]
 fn invalid_project_buffer_still_observes_nested_project_boundaries() {
     let tmp = tempfile::tempdir().unwrap();
     let project = tmp.path().join("Project.m1prj");
