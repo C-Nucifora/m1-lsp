@@ -14,12 +14,16 @@ use tower_lsp::lsp_types::{Location, Position, Range, Url};
 #[derive(Clone)]
 pub struct LoadedProject {
     pub project: Arc<Project>,
+    // Preserve the most recent valid editor XML while re-inferring script
+    // return types. Unedited projects can use their on-disk XML.
+    edited_xml: Option<Arc<str>>,
+    inferred_from: u64,
     pub root: PathBuf,
     pub m1prj_path: PathBuf,
     pub m1cfg_path: Option<PathBuf>,
     /// `.m1dbc` files merged into the project (watched for reload).
     pub dbc_paths: Vec<PathBuf>,
-    /// Every `*.m1scr` under the root, found once at load (see `walk_scripts`).
+    /// Every `*.m1scr` under the root, found once at load (see `project_files`).
     pub script_files: Vec<PathBuf>,
     /// Backing-file basename → Function/Method symbol path, computed once at
     /// load (#343). `script_symbol` used to scan the whole symbol table —
@@ -31,6 +35,16 @@ pub struct LoadedProject {
 }
 
 impl LoadedProject {
+    /// The file watcher can lag behind a debugger request. A replay must use
+    /// the same scripts, databases and default calibration as its source index.
+    pub(crate) fn source_membership_matches_disk(&self, use_project_config: bool) -> bool {
+        let files = project_files(&self.root);
+        !files.incomplete
+            && files.scripts == self.script_files
+            && files.dbcs == self.dbc_paths
+            && (!use_project_config || project_config(&self.root) == self.m1cfg_path)
+    }
+
     /// The definition [`Location`] of a project symbol: its backing script/DBC
     /// file (at the start) for file-backed symbols, else the `.m1prj` at the
     /// symbol's declared line. `None` if no definition site is known or the path
@@ -133,23 +147,105 @@ pub(crate) fn contained_join(root: &Path, filename: &str) -> Option<PathBuf> {
     Some(root.join(rel))
 }
 
-/// Every `*.m1scr` file under `root`, recursively (sorted). Taken from the
-/// filesystem rather than the symbol table's `Filename` attributes, because a
-/// real `.m1prj` typically omits `Filename=` (scripts are matched to components
-/// by the path-encoding convention) — so the symbol-based list would be empty.
-/// Computed once at load and cached in [`LoadedProject::script_files`] for the
-/// workspace-wide features (cross-file references, rename). Discovery goes
-/// through the shared hardened walk ([`m1_workspace::find_scripts`]:
-/// symlink-skip, depth cap — the m1-workspace#7 guarantees — #256).
-fn walk_scripts(root: &Path) -> Vec<PathBuf> {
-    m1_workspace::find_scripts(root)
-        .into_iter()
-        .filter(|file| belongs_to_project(root, file))
-        .collect()
+#[derive(Default)]
+struct ProjectFiles {
+    scripts: Vec<PathBuf>,
+    dbcs: Vec<PathBuf>,
+    // Navigation can use a partial index. A replay needs a verified file set.
+    incomplete: bool,
+}
+
+/// The pinned workspace walk only accepts lowercase extensions. Keep its
+/// symlink and depth rules while collecting both kinds of source in one pass.
+/// Replace this adapter when the shared project-aware walk is released.
+fn project_files(root: &Path) -> ProjectFiles {
+    const MAX_WALK_DEPTH: usize = 64; // m1-workspace v0.14.1
+    let mut files = ProjectFiles::default();
+    let root = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    };
+    let mut pending = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            files.incomplete = true;
+            continue;
+        };
+        let entries: Vec<_> = entries
+            .filter_map(|entry| entry.inspect_err(|_| files.incomplete = true).ok())
+            .collect();
+        if depth > 0 && entries.iter().any(is_project_marker) {
+            continue;
+        }
+        for entry in entries {
+            let Ok(kind) = entry.file_type() else {
+                files.incomplete = true;
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                if depth < MAX_WALK_DEPTH && !entry.file_name().eq_ignore_ascii_case(".git") {
+                    pending.push((path, depth + 1));
+                }
+            } else if kind.is_file()
+                && let Some(ext) = path.extension()
+            {
+                if ext.eq_ignore_ascii_case(m1_workspace::SCRIPT_EXT) {
+                    files.scripts.push(path);
+                } else if ext.eq_ignore_ascii_case(m1_workspace::DBC_EXT) {
+                    files.dbcs.push(path);
+                }
+            }
+        }
+    }
+    files.scripts.sort();
+    files.dbcs.sort();
+    files
+}
+
+fn is_project_marker(entry: &std::fs::DirEntry) -> bool {
+    entry
+        .file_name()
+        .eq_ignore_ascii_case(m1_workspace::PROJECT_FILE)
+        && entry.file_type().is_ok_and(|kind| kind.is_file())
+}
+
+/// Match the upcoming workspace finder. Prefer the canonical spelling in
+/// the nearest directory and retain the actual filename for editor URIs.
+fn project_descriptor(start: &Path) -> Option<PathBuf> {
+    let start = absolute_dir(start)?;
+    for dir in start.ancestors() {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        let mut candidate = None;
+        for entry in entries {
+            let entry = entry.ok()?;
+            if is_project_marker(&entry) {
+                let path = entry.path();
+                if entry.file_name() == m1_workspace::PROJECT_FILE {
+                    return Some(path);
+                }
+                if candidate.as_ref().is_none_or(|best| &path < best) {
+                    candidate = Some(path);
+                }
+            }
+        }
+        if candidate.is_some() {
+            return candidate;
+        }
+    }
+    None
 }
 
 /// A nested project owns its discovered scripts and databases independently.
 pub(crate) fn belongs_to_project(root: &Path, file: &Path) -> bool {
+    if !file.starts_with(root) {
+        return false;
+    }
     let Some(parent) = file.parent() else {
         return false;
     };
@@ -158,9 +254,10 @@ pub(crate) fn belongs_to_project(root: &Path, file: &Path) -> bool {
             return true;
         }
         if dir
-            .join(m1_workspace::PROJECT_FILE)
-            .symlink_metadata()
-            .is_ok_and(|metadata| metadata.file_type().is_file())
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+            || std::fs::read_dir(dir)
+                .is_ok_and(|entries| entries.flatten().any(|entry| is_project_marker(&entry)))
         {
             return false;
         }
@@ -168,11 +265,52 @@ pub(crate) fn belongs_to_project(root: &Path, file: &Path) -> bool {
     false
 }
 
-fn project_dbc_files(root: &Path) -> Vec<PathBuf> {
-    m1_workspace::find_dbc_files(root)
-        .into_iter()
-        .filter(|file| belongs_to_project(root, file))
-        .collect()
+fn absolute_dir(root: &Path) -> Option<PathBuf> {
+    let root = std::env::current_dir().ok()?.join(root);
+    if root
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        root.canonicalize().ok()
+    } else {
+        Some(root)
+    }
+}
+
+/// Match the project checker until m1-workspace releases scoped calibration
+/// discovery. A shared ancestor can supply a calibration, but another
+/// project's directory owns its own settings.
+fn project_config(root: &Path) -> Option<PathBuf> {
+    let root = absolute_dir(root)?;
+    for dir in root.ancestors() {
+        let mut configs = Vec::new();
+        for entry in std::fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let path = entry.path();
+            let marker = name.eq_ignore_ascii_case(m1_workspace::PROJECT_FILE);
+            let is_cfg = path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(m1_workspace::CONFIG_EXT));
+            if !(marker || is_cfg) || !entry.file_type().ok()?.is_file() {
+                continue;
+            }
+            if marker && dir != root {
+                return None;
+            }
+            if is_cfg {
+                configs.push((
+                    name != "parameters.m1cfg",
+                    !name.eq_ignore_ascii_case("parameters.m1cfg"),
+                    path,
+                ));
+            }
+        }
+        if let Some((_, _, path)) = configs.into_iter().min() {
+            return Some(path);
+        }
+    }
+    None
 }
 
 /// Basename → symbol-path index for the Function/Method symbols that back
@@ -197,15 +335,40 @@ fn script_symbol_index(project: &Project) -> std::collections::HashMap<String, S
 /// `Project::function_symbol_for_script` matches on the basename — this mirrors
 /// the CLI's `gather_project_scripts`. Tolerant decode (UTF-8 → Windows-1252) so
 /// a `°`-bearing MoTeC script is included; an unreadable file is skipped.
-fn scripts_from_disk(script_files: &[PathBuf]) -> Vec<(String, String)> {
-    script_files
+fn scripts_from_disk(script_files: &[PathBuf]) -> (u64, Vec<(String, String)>) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let sources = script_files
         .iter()
-        .filter_map(|p| {
-            let name = p.file_name()?.to_str()?.to_string();
-            let src = crate::disk_read::read_disk(p)?;
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?.to_string();
+            let src = crate::disk_read::read_disk(path)?;
+            path.hash(&mut hasher);
+            src.hash(&mut hasher);
             Some((name, src))
         })
-        .collect()
+        .collect();
+    (hasher.finish(), sources)
+}
+
+/// Inference only fills missing return slots. Always start from declared
+/// information so a changed or removed callee can also lose an inferred type.
+fn build_model(
+    path: &Path,
+    edited_xml: Option<&str>,
+    cfg: &Option<PathBuf>,
+    dbcs: &[PathBuf],
+    parsed: &[m1_typecheck::parsed::ParsedScript],
+) -> Result<Project, String> {
+    let project = match edited_xml {
+        Some(text) => Project::from_xml_with_module_dirs(text, &[]),
+        None => Project::load(path),
+    }
+    .map_err(|e| e.to_string())?;
+    let mut project = augment(project, path.parent().unwrap_or(Path::new(".")), cfg, dbcs)?;
+    project.infer_return_types(parsed);
+    project.infer_channel_writes(parsed);
+    Ok(project)
 }
 
 /// Apply the disk-sourced `.m1cfg`/`.m1dbc` augmentation to a freshly-parsed
@@ -339,6 +502,7 @@ pub struct ProjectStore {
 
 /// The cached cross-script analysis; see [`ProjectStore::analysis`].
 struct ProjectAnalysis {
+    loaded: Arc<LoadedProject>,
     generation: u64,
     epoch: u64,
     /// Combined hash of every project script's path + on-disk content.
@@ -367,7 +531,7 @@ impl ProjectStore {
     /// Every accessor goes through this, so nothing holds the `inner` lock
     /// while it computes; a queued reload writer only ever waits for a pointer
     /// clone.
-    fn snapshot(&self) -> Option<Arc<LoadedProject>> {
+    pub(crate) fn snapshot(&self) -> Option<Arc<LoadedProject>> {
         self.inner.read().unwrap().clone()
     }
 
@@ -392,7 +556,7 @@ impl ProjectStore {
                 // Copy only the file metadata when a reader retains a snapshot.
                 // The immutable model may contain valid unsaved project edits.
                 let project = Arc::make_mut(project);
-                project.script_files = walk_scripts(&project.root);
+                project.script_files = project_files(&project.root).scripts;
                 self.bump_generation();
             }
         }
@@ -630,7 +794,6 @@ impl ProjectStore {
     /// parse + taint solve once — the losers wait, then read the freshly built
     /// cache. The expensive work itself runs with no RwLock held, as before.
     fn ensure_analysis(&self) {
-        use std::hash::{Hash, Hasher};
         if self.analysis.read().unwrap().is_some() {
             return;
         }
@@ -643,27 +806,34 @@ impl ProjectStore {
             return;
         };
         let epoch = self.analysis_epoch.load(Ordering::Acquire);
-        let script_files = &project.script_files;
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        let mut scripts: Vec<(String, String)> = Vec::with_capacity(script_files.len());
-        for path in script_files {
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Some(src) = crate::disk_read::read_disk(path) else {
-                continue;
-            };
-            path.hash(&mut hasher);
-            src.hash(&mut hasher);
-            scripts.push((name.to_string(), src));
-        }
-        let content_hash = hasher.finish();
-
-        // Reparse once and re-solve the cross-script taint graph (both
-        // expensive, both run here with no RwLock held).
+        let (content_hash, scripts) = scripts_from_disk(&project.script_files);
+        // Share the parse used by the cross-script solver. The normal warm
+        // path needs neither an XML reload nor a second pass over the scripts.
         let parsed = m1_typecheck::parsed::parse_all(&scripts);
-        let taints = m1_typecheck::cross_script::solve(&project.project, &parsed);
+        let loaded = if project.inferred_from == content_hash {
+            project
+        } else {
+            let Ok(model) = build_model(
+                &project.m1prj_path,
+                project.edited_xml.as_deref(),
+                &project.m1cfg_path,
+                &project.dbc_paths,
+                &parsed,
+            ) else {
+                // A project reload may be in flight. Do not mark stale
+                // inference as current if an auxiliary file is unreadable.
+                return;
+            };
+            Arc::new(LoadedProject {
+                script_symbols: script_symbol_index(&model),
+                project: Arc::new(model),
+                inferred_from: content_hash,
+                ..(*project).clone()
+            })
+        };
+        let taints = m1_typecheck::cross_script::solve(&loaded.project, &parsed);
         self.install_analysis(Arc::new(ProjectAnalysis {
+            loaded,
             generation,
             epoch,
             content_hash,
@@ -675,12 +845,13 @@ impl ProjectStore {
 
     fn install_analysis(&self, candidate: Arc<ProjectAnalysis>) {
         // Hold both guards so a reload cannot pass validation before installation.
-        let current = self.inner.read().unwrap();
+        let mut current = self.inner.write().unwrap();
         let mut analysis = self.analysis.write().unwrap();
-        if current.is_some()
+        if let Some(project) = current.as_mut()
             && self.generation.load(Ordering::Acquire) == candidate.generation
             && self.analysis_epoch.load(Ordering::Acquire) == candidate.epoch
         {
+            *project = candidate.loaded.clone();
             *analysis = Some(candidate);
         }
     }
@@ -837,7 +1008,7 @@ impl ProjectStore {
     /// `Ok(true)` if a project was loaded, `Ok(false)` if none was found, and
     /// `Err(msg)` if a found project failed to load (store is left empty).
     pub fn discover_and_load(&self, start_dir: &Path) -> Result<bool, String> {
-        let Some(m1prj_path) = m1_workspace::find_project_file(start_dir) else {
+        let Some(m1prj_path) = project_descriptor(start_dir) else {
             self.replace_project(None);
             self.invalidate_call_graph();
             self.invalidate_analysis();
@@ -848,49 +1019,13 @@ impl ProjectStore {
 
     /// Load a specific `Project.m1prj` (used by discovery and the `project_file` option).
     pub fn load_from(&self, m1prj_path: &Path) -> Result<bool, String> {
-        let root = m1prj_path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let m1cfg_path = m1_workspace::find_config_file(&root);
-        let dbc_paths = project_dbc_files(&root);
-        // Build the full project first; if .m1prj or .m1cfg fails, clear the
-        // store so we don't keep serving a stale/partial project. A bad .m1dbc
-        // is non-fatal (skipped in `augment`) — one malformed CAN file must not
-        // blank the whole model.
-        let build = || -> Result<Project, String> {
-            let project = Project::load(m1prj_path).map_err(|e| e.to_string())?;
-            augment(project, &root, &m1cfg_path, &dbc_paths)
-        };
-        match build() {
-            Ok(mut project) => {
-                let script_files = walk_scripts(&root);
-                // Infer user-function/method return types from the whole project's
-                // scripts once at load — parity with the CLI, which runs
-                // `infer_return_types` before checking callers so their call sites
-                // resolve to a concrete type instead of staying Unknown (#110).
-                // Done at load (not per keystroke) since it reads disk; refreshed
-                // by a reload when the project model changes.
-                let scripts = scripts_from_disk(&script_files);
-                project.infer_return_types(&m1_typecheck::parsed::parse_all(&scripts));
-                let script_symbols = script_symbol_index(&project);
-                self.replace_project(Some(LoadedProject {
-                    project: Arc::new(project),
-                    root,
-                    m1prj_path: m1prj_path.to_path_buf(),
-                    m1cfg_path,
-                    dbc_paths,
-                    script_files,
-                    script_symbols,
-                }));
-                self.invalidate_call_graph();
-                self.invalidate_analysis();
-                Ok(true)
-            }
-            Err(e) => {
-                self.replace_project(None);
-                self.invalidate_call_graph();
-                self.invalidate_analysis();
-                Err(e)
-            }
+        let result = self.load_model(m1prj_path.to_path_buf(), None);
+        if result.is_err() {
+            self.replace_project(None);
+            self.invalidate_call_graph();
+            self.invalidate_analysis();
         }
+        result
     }
 
     /// Rebuild the cached project from edited `.m1prj` **text** (not disk), then
@@ -902,25 +1037,37 @@ impl ProjectStore {
     /// previous model is **kept** (not cleared) — a transiently invalid edit
     /// shouldn't drop the whole project; `Err` is returned for logging.
     pub fn reload_from_m1prj_text(&self, m1prj_text: &str) -> Result<bool, String> {
-        let (root, m1prj_path) = {
-            let guard = self.inner.read().unwrap();
-            let Some(lp) = guard.as_ref() else {
-                return Ok(false);
-            };
-            (lp.root.clone(), lp.m1prj_path.clone())
+        let Some(path) = self.with_project(|p| p.map(|lp| lp.m1prj_path.clone())) else {
+            return Ok(false);
         };
-        let m1cfg_path = m1_workspace::find_config_file(&root);
-        let dbc_paths = project_dbc_files(&root);
-        let mut project = Project::from_xml(m1prj_text)
-            .map_err(|e| e.to_string())
-            .and_then(|p| augment(p, &root, &m1cfg_path, &dbc_paths))?;
-        let script_files = walk_scripts(&root);
-        // Re-infer return types against the refreshed model (as at load, #110).
-        let scripts = scripts_from_disk(&script_files);
-        project.infer_return_types(&m1_typecheck::parsed::parse_all(&scripts));
+        self.load_model(path, Some(Arc::from(m1prj_text)))
+    }
+
+    fn load_model(
+        &self,
+        m1prj_path: PathBuf,
+        edited_xml: Option<Arc<str>>,
+    ) -> Result<bool, String> {
+        let root = m1prj_path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let m1cfg_path = project_config(&root);
+        let ProjectFiles {
+            scripts: script_files,
+            dbcs: dbc_paths,
+            ..
+        } = project_files(&root);
+        let (inferred_from, scripts) = scripts_from_disk(&script_files);
+        let project = build_model(
+            &m1prj_path,
+            edited_xml.as_deref(),
+            &m1cfg_path,
+            &dbc_paths,
+            &m1_typecheck::parsed::parse_all(&scripts),
+        )?;
         let script_symbols = script_symbol_index(&project);
         self.replace_project(Some(LoadedProject {
             project: Arc::new(project),
+            inferred_from,
+            edited_xml,
             root,
             m1prj_path,
             m1cfg_path,
@@ -998,8 +1145,9 @@ mod tests {
                 absolute.clone(),
                 absolute.join("relative"),
             ] {
-                assert_eq!(walk_scripts(&root).len(), 2, "root={root:?}");
-                assert_eq!(project_dbc_files(&root).len(), 1, "root={root:?}");
+                let ProjectFiles { scripts, dbcs, .. } = project_files(&root);
+                assert_eq!(scripts.len(), 2, "root={root:?}");
+                assert_eq!(dbcs.len(), 1, "root={root:?}");
             }
             return;
         }
@@ -1035,6 +1183,35 @@ mod tests {
             String::from_utf8_lossy(&result.stderr)
         );
         assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn mixed_case_discovery_ignores_other_projects_and_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for name in ["scripts", "archive", ".git"] {
+            let dir = root.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("DEMO.UPDATE.M1SCR"), "local x = 1;").unwrap();
+            std::fs::write(dir.join("Bus.M1Dbc"), DBC).unwrap();
+        }
+        std::fs::write(root.join("archive/PROJECT.M1PRJ"), M1PRJ).unwrap();
+        write_project(root);
+        let store = ProjectStore::new();
+        store
+            .discover_and_load(&root.join("archive/Scripts"))
+            .unwrap();
+        assert_eq!(
+            store.snapshot().unwrap().m1prj_path,
+            root.join("archive/PROJECT.M1PRJ")
+        );
+        let ProjectFiles { scripts, dbcs, .. } = project_files(root);
+        assert_eq!(scripts, [root.join("scripts/DEMO.UPDATE.M1SCR")]);
+        assert_eq!(dbcs, [root.join("scripts/Bus.M1Dbc")]);
+        assert!(!belongs_to_project(
+            root,
+            &root.join("archive/DEMO.UPDATE.M1SCR")
+        ));
     }
 
     #[test]

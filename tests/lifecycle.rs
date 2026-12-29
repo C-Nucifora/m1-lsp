@@ -22,7 +22,15 @@ impl Drop for Client {
 
 impl Client {
     fn new(capabilities: Value) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_m1-lsp"))
+        Self::start(capabilities, None)
+    }
+
+    fn start(capabilities: Value, evaluator: Option<&std::path::Path>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_m1-lsp"));
+        if let Some(binary) = evaluator {
+            command.env("M1_EVAL_PATH", binary);
+        }
+        let mut child = command
             .arg("--stdio")
             .env("TOKIO_WORKER_THREADS", "2")
             .stdin(Stdio::piped())
@@ -702,4 +710,196 @@ fn rename_rejects_closed_or_reopened_source_while_progress_is_pending() {
             }
         }
     }
+}
+
+#[test]
+fn projectless_servers_ignore_broadcast_reloads_and_parent_servers_ignore_child_scripts() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let child = root.join("nested");
+    std::fs::create_dir(&child).unwrap();
+    let uri = |path: &std::path::Path| tower_lsp::lsp_types::Url::from_file_path(path).unwrap();
+    let mut client = Client::new(json!({"textDocument":{"diagnostic":{}}}));
+    let script = "Signal = 1;\n";
+    let xml = r#"<Project><Component Classname="BuiltIn.Channel" Name="Root.Signal"><Props Type="f32"/></Component></Project>"#;
+    std::fs::write(child.join("Project.m1prj"), xml).unwrap();
+    std::fs::write(child.join("Child.m1scr"), script).unwrap();
+    let own = uri(&root.join("Main.m1scr"));
+    let nested = uri(&child.join("Child.m1scr"));
+    client.open(own.as_str(), script);
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes":[{"uri":uri(&child.join("Project.m1prj")),"type":2}]}),
+    );
+    assert!(client.request("workspace/symbol", json!({"query":""}))["result"].is_null());
+
+    std::fs::write(root.join("Project.m1prj"), xml).unwrap();
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes":[{"uri":uri(&root.join("Project.m1prj")),"type":1}]}),
+    );
+    client.open(nested.as_str(), "if (\nSignal = 1;\n");
+    for method in [
+        "definition",
+        "references",
+        "hover",
+        "codeLens",
+        "completion",
+    ] {
+        let result = client.request(
+            &format!("textDocument/{method}"),
+            json!({
+                "textDocument":{"uri":nested},"position":{"line":1,"character":2},
+                "context":{"includeDeclaration":true,"triggerKind":1}
+            }),
+        );
+        assert!(
+            result.get("error").is_none() && result["result"].is_null(),
+            "{method}: {result}"
+        );
+    }
+    let report = client.request(
+        "textDocument/diagnostic",
+        json!({"textDocument":{"uri":nested}}),
+    );
+    assert_eq!(report["result"]["items"], json!([]));
+    let definition = client.request(
+        "textDocument/definition",
+        json!({"textDocument":{"uri":own},"position":{"line":0,"character":2}}),
+    );
+    assert_eq!(
+        definition["result"]["uri"],
+        json!(uri(&root.join("Project.m1prj")))
+    );
+}
+
+#[test]
+fn callers_get_fresh_inferred_return_types_after_save_or_watcher_events() {
+    let tmp = tempfile::tempdir().unwrap();
+    let xml = r#"<Project>
+        <Component Classname="BuiltIn.GroupCompound" Name="Root.Demo"/>
+        <Component Classname="BuiltIn.Channel" Name="Root.Demo.Count"><Props Type="u32"/></Component>
+        <Component Classname="BuiltIn.FuncUser" Name="Root.Demo.Compute"/>
+        <Component Classname="BuiltIn.FuncUser" Name="Root.Demo.Caller"/>
+    </Project>"#;
+    let path = tmp.path().join("Project.m1prj");
+    let compute = tmp.path().join("Demo.Compute.m1scr");
+    let caller = tmp.path().join("Demo.Caller.m1scr");
+    let uri = |p: &std::path::Path| tower_lsp::lsp_types::Url::from_file_path(p).unwrap();
+    let text = "local r = Demo.Compute();\nDemo.Count = r;\n";
+    std::fs::write(&path, xml.replace("Count", "Unedited")).unwrap();
+    std::fs::write(&compute, "Out = 1;\n").unwrap();
+    std::fs::write(&caller, text).unwrap();
+    let mut client = Client::new(json!({"textDocument":{"diagnostic":{}}}));
+    client.open(uri(&caller).as_str(), text);
+    client.open(uri(&path).as_str(), xml);
+    let mismatch = |client: &mut Client| {
+        let report = client.request(
+            "textDocument/diagnostic",
+            json!({"textDocument":{"uri":uri(&caller)}}),
+        );
+        report["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "T030")
+    };
+    assert!(!mismatch(&mut client));
+    std::fs::write(&compute, "Out = 1.5;\n").unwrap();
+    client.notify(
+        "textDocument/didSave",
+        json!({"textDocument":{"uri":uri(&compute)}}),
+    );
+    assert!(mismatch(&mut client));
+    std::fs::write(&compute, "Out = 1;\n").unwrap();
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes":[{"uri":uri(&compute),"type":2}]}),
+    );
+    assert!(!mismatch(&mut client));
+}
+
+#[test]
+fn trace_extension_plays_saved_channels_and_rejects_foreign_or_unsaved_sources() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let uri = |name| tower_lsp::lsp_types::Url::from_file_path(root.join(name)).unwrap();
+    let xml = r#"<Project>
+        <Component Classname="BuiltIn.GroupCompound" Name="Root.Fan"/>
+        <Component Classname="BuiltIn.Channel" Name="Root.Fan.Speed"><Props Type="f32"/></Component>
+        <Component Classname="BuiltIn.Channel" Name="Root.Fan.Output"><Props Type="f32"/></Component>
+        <Component Classname="BuiltIn.Parameter" Name="Root.Fan.Gain"><Props Type="f32"/></Component>
+        <Component Classname="BuiltIn.FuncUser" Filename="Fan.Update.m1scr" Name="Root.Fan.Update"/>
+    </Project>"#;
+    let script = "Output = Speed * Gain;\n";
+    std::fs::write(root.join("PROJECT.M1PRJ"), xml).unwrap();
+    std::fs::write(
+        root.join("parameters.m1cfg"),
+        r#"<Configuration><Group Name=""><Parameter Name="Fan.Gain">
+        <Cell Type="f32"><![CDATA[2.0]]></Cell>
+        </Parameter></Group></Configuration>"#,
+    )
+    .unwrap();
+    std::fs::create_dir(root.join("Scripts")).unwrap();
+    std::fs::write(root.join("Scripts/Fan.Update.m1scr"), script).unwrap();
+    std::fs::write(
+        root.join("input.toml"),
+        r#"mode = "function"
+target = "Fan.Update"
+duration_s = 0.03
+base_rate_hz = 100.0
+[[inputs]]
+channel = "Root.Fan.Speed"
+const = 20.0
+"#,
+    )
+    .unwrap();
+    // Force the embedded path, even when an unrelated CLI is installed on PATH.
+    let mut client = Client::start(json!({}), Some(&root.join("missing-evaluator")));
+    client.open(uri("Scripts/Fan.Update.m1scr").as_str(), script);
+    let params = json!({
+        "project":uri("PROJECT.M1PRJ"), "run":{"input":uri("input.toml")},
+        "watches":["Root.Fan.Output"], "breakpoints":[{"condition":"Root.Fan.Output == 40"}],
+        "advance":"next"
+    });
+    let response = client.request("m1/debugTrace", params.clone());
+    assert_eq!(response["result"]["tick"], 1, "{response}");
+    assert_eq!(response["result"]["execution"], false);
+    assert_eq!(
+        response["result"]["watches"][0]["samples"][1].as_f64(),
+        Some(40.0)
+    );
+    // No watcher event has arrived. None of the stamped files changed, but
+    // the existing script now belongs to a different project.
+    let marker = root.join("Scripts/PROJECT.M1PRJ");
+    std::fs::write(&marker, "<Project/>").unwrap();
+    let stale = client.request("m1/debugTrace", params.clone());
+    assert_eq!(stale["error"]["code"], -32801, "{stale}");
+    std::fs::remove_file(marker).unwrap();
+
+    let mut compare = params.clone();
+    compare["baseline"] = json!({"input":uri("input.toml"),"skipProjectConfig":true});
+    let response = client.request("m1/debugTrace", compare);
+    let watch = &response["result"]["watches"][0];
+    assert_eq!(watch["samples"][1].as_f64(), Some(40.0), "{response}");
+    assert_eq!(watch["baseline"][1].as_f64(), Some(0.0), "{response}");
+    let mut wrong = params.clone();
+    wrong["project"] = json!(uri("unrelated/Project.m1prj"));
+    assert!(client.request("m1/debugTrace", wrong)["error"].is_object());
+    let mut unsupported = params.clone();
+    unsupported["run"]["overrides"] = json!({"Root.Fan.Speed":12.0});
+    assert!(
+        client.request("m1/debugTrace", unsupported)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--debug-trace")
+    );
+    client.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":uri("Scripts/Fan.Update.m1scr"),"version":2},
+            "contentChanges":[{"text":"Output = 0;"}]
+        }),
+    );
+    assert!(client.request("m1/debugTrace", params)["error"].is_object());
 }

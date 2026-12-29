@@ -52,6 +52,7 @@ async fn initialize_advertises_capabilities() {
     write_msg(&mut client, &initialize_msg(1)).await;
     let resp = read_msg(&mut client).await;
     let caps = &resp["result"]["capabilities"];
+    assert_eq!(caps["experimental"]["m1TraceDebugger"], json!(true));
     assert_eq!(caps["documentFormattingProvider"], json!(true));
     assert_eq!(caps["textDocumentSync"], json!(2)); // INCREMENTAL == 2 (#270)
     assert_eq!(caps["hoverProvider"], json!(true));

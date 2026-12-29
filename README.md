@@ -38,6 +38,15 @@ same channel written group-relative in one script and read full-path in
 another collapses onto one entity — navigation follows the project's real
 data flow, not textual spellings.
 
+Each server resolves navigation and diagnostics within its own project. A
+nested `Project.m1prj` starts a separate project. Saving a script refreshes
+inferred return types and channel writes for callers in the same project.
+
+Workspace symbol search accepts a path fragment and filters. For example,
+`tag:"Cooling Fan" security:"Master Calibration"` finds matching components
+and `rate:100Hz Fan` finds scheduled fan scripts. Rates also accept plain
+numbers or `Startup`. Use JSON string escaping for quotes in a tag.
+
 ## Install
 
 Prebuilt binaries for Linux x64, Windows x64, and Apple-Silicon macOS are
@@ -104,6 +113,56 @@ inlay refresh when supported. The next hover or inlay request checks the
 source file's size and modification time. A change rebuilds the trace
 and refreshes visible inlays. Resend the same configuration to force a
 reload if an edit preserved both.
+
+## Replay a saved simulation
+
+Clients can check `capabilities.experimental.m1TraceDebugger` and send the
+custom `m1/debugTrace` request over the existing local stdio connection.
+Use file URIs for the project and input. Ticks and source lines are zero-based.
+
+```json
+{
+  "project": "file:///example/Project.m1prj",
+  "run": { "input": "file:///example/scenario.toml" },
+  "tick": 0,
+  "watches": ["Root.Fan.Requested"],
+  "breakpoints": [{ "condition": "Root.Fan.Temperature >= 95" }],
+  "advance": "next"
+}
+```
+
+The result contains the selected tick and time, watch samples, the first
+difference for each changed channel and the calculations at this tick.
+Pass a calculation ID as `inspect` to follow its dependencies across ticks.
+Set `advance` to `next` or `previous` to find the next matching breakpoint.
+A breakpoint can include `uri` and `line`, a channel condition, or both.
+Conditions compare a channel to a JSON scalar using `==`, `!=`, `>`, `>=`,
+`<` or `<=`. Ordering requires numbers. Missing samples never trigger a stop.
+
+Use `baseline` with the same shape as `run` to compare two runs on identical
+time axes. Both accept an optional `config` file URI and `overrides` object
+keyed by channel path. Overrides are temporary numbers or booleans. A
+scenario also accepts `{"series":[[0,20],[0.1,100]]}` as an override value.
+
+The server uses the project's calibration by default. To replay a CI case
+that omitted its calibration, set `"skipProjectConfig": true` on both
+`run` and any `baseline`. An explicit `config` always takes precedence.
+
+For source breakpoints, input overrides, explicit `config` files and
+calculations, install an `m1-eval` build supporting `--debug-trace`
+and `--strict-inputs` next to the server or on
+`PATH`. The server checks `M1_EVAL_PATH` first. Otherwise, the embedded
+evaluator still supports channel playback, conditions and comparisons.
+The debugger checks `m1-eval --capabilities` for each model requested by
+`[simulation]`. If support is missing, it stops before running the scenario.
+Hover and inlay hints use the embedded evaluator and hide values for these
+scenarios. The embedded evaluator also skips runs if it would cross into a
+nested project or follow linked sources. Use the debugger with a recent
+`m1-eval` for projects that contain other revisions.
+
+The debugger uses saved files. Close the session with `{"project":"file:///example/Project.m1prj","close":true}`
+to discard cached runs. Traces can contain private project values and
+script excerpts. Keep protocol logs private.
 
 ## Development
 

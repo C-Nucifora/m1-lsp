@@ -165,7 +165,10 @@ impl Backend {
         // script writes, which needs its text: prefer the open buffer — whose
         // incrementally-maintained CST (#270) is reused instead of re-parsing
         // the whole file per request (#343) — and fall back to disk.
-        let doc = self.doc_context(&uri);
+        if !self.owns_document(&uri) {
+            return Ok(None);
+        }
+        let doc = self.open_document(&uri);
         let disk_text = if doc.is_none() {
             uri.to_file_path()
                 .ok()
@@ -207,6 +210,9 @@ impl Backend {
         &self,
         params: CallHierarchyIncomingCallsParams,
     ) -> Result<Option<Vec<CallHierarchyIncomingCall>>> {
+        if !self.owns_document(&params.item.uri) {
+            return Ok(None);
+        }
         let enc = self.enc();
         let open_text = |u: &Url| self.docs.get(u).map(|d| d.text.clone());
         // Uses the cached graph from this interaction's `prepare` (rebuilt only if
@@ -223,6 +229,9 @@ impl Backend {
         &self,
         params: CallHierarchyOutgoingCallsParams,
     ) -> Result<Option<Vec<CallHierarchyOutgoingCall>>> {
+        if !self.owns_document(&params.item.uri) {
+            return Ok(None);
+        }
         let enc = self.enc();
         let open_text = |u: &Url| self.docs.get(u).map(|d| d.text.clone());
         // Uses the cached graph from this interaction's `prepare` (rebuilt only if

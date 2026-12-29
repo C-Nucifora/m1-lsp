@@ -29,17 +29,25 @@ pub fn workspace_symbols(loaded: &LoadedProject, query: &str) -> Vec<SymbolInfor
     let mut rate: Option<RateFacet> = None;
     let mut vtype: Option<String> = None;
     let mut free = String::new();
-    for tok in query.split_whitespace() {
+    let Some(tokens) = query_tokens(query) else {
+        return vec![];
+    };
+    for tok in tokens {
         match tok.split_once(':') {
             Some(("tag", v)) => tag = Some(v.to_string()),
             Some(("security", v)) => security = Some(v.to_lowercase()),
-            Some(("rate", v)) => rate = RateFacet::parse(v),
+            Some(("rate", v)) => {
+                let Some(parsed) = RateFacet::parse(v) else {
+                    return vec![];
+                };
+                rate = Some(parsed);
+            }
             Some(("type", v)) => vtype = Some(v.to_lowercase()),
             _ => {
                 if !free.is_empty() {
                     free.push(' ');
                 }
-                free.push_str(tok);
+                free.push_str(&tok);
             }
         }
     }
@@ -88,6 +96,35 @@ pub fn workspace_symbols(loaded: &LoadedProject, query: &str) -> Vec<SymbolInfor
         .collect()
 }
 
+/// Native M1 tags can contain whitespace. Accept JSON strings after the
+/// colon, including escaped quotes and backslashes. An unfinished quoted
+/// filter must never silently widen the search to all symbols.
+fn query_tokens(mut query: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    while !query.trim_start().is_empty() {
+        query = query.trim_start();
+        let end = query.find(char::is_whitespace).unwrap_or(query.len());
+        let token = &query[..end];
+        if let Some((key, value)) = token.split_once(':')
+            && matches!(key, "tag" | "security" | "rate" | "type")
+            && value.starts_with('"')
+        {
+            let rest = &query[key.len() + 1..];
+            let mut json = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+            let value = json.next()?.ok()?;
+            query = &rest[json.byte_offset()..];
+            if !query.is_empty() && !query.starts_with(char::is_whitespace) {
+                return None;
+            }
+            tokens.push(format!("{key}:{value}"));
+        } else {
+            tokens.push(token.to_owned());
+            query = &query[end..];
+        }
+    }
+    Some(tokens)
+}
+
 /// The `rate:` facet value: a numeric execution rate in Hz, or the named
 /// `Startup` schedule slice. A numeric rate matches functions triggered by a
 /// resolvable clock (`On <N>Hz`); `Startup` matches startup-scheduled functions,
@@ -100,14 +137,19 @@ enum RateFacet {
 }
 
 impl RateFacet {
-    /// Parse a `rate:` value: `Startup` (case-insensitive) or a float. `None` for
-    /// anything else, so an unrecognised value filters nothing out silently rather
-    /// than matching everything.
+    /// Accept a positive rate with or without a case-insensitive Hz suffix.
     fn parse(v: &str) -> Option<RateFacet> {
         if v.eq_ignore_ascii_case("startup") {
             return Some(RateFacet::Startup);
         }
-        v.parse::<f64>().ok().map(RateFacet::Hz)
+        let normalized = v.to_ascii_lowercase();
+        normalized
+            .strip_suffix("hz")
+            .unwrap_or(&normalized)
+            .parse::<f64>()
+            .ok()
+            .filter(|hz| hz.is_finite() && *hz > 0.0)
+            .map(RateFacet::Hz)
     }
 
     fn matches(&self, s: &Symbol) -> bool {
@@ -156,7 +198,7 @@ mod tests {
   <Component Classname="BuiltIn.EventKernel" Name="Root.Events.On 100Hz"/>
   <Component Classname="BuiltIn.EventKernel" Name="Root.Events.On Startup"/>
   <Component Classname="BuiltIn.Channel" Name="Root.Engine.Speed"><Props Type="f32" SelectedTags="Engine Normal" Security="Tune"/></Component>
-  <Component Classname="BuiltIn.Channel" Name="Root.Engine.Temperature"><Props Type="f32" SelectedTags="Vehicle"/></Component>
+  <Component Classname="BuiltIn.Channel" Name="Root.Engine.Temperature"><Props Type="f32" SelectedTags="Vehicle"><List.UserTags><Entry Value="Cooling Fan"/></List.UserTags></Props></Component>
   <Component Classname="BuiltIn.Channel" Name="Root.Engine.Count"><Props Type="s32"/></Component>
   <Component Classname="BuiltIn.FuncUser" Name="Root.Engine.Update" Filename="Engine Update.m1scr"><Props SelectedTrigger="Parent.Parent.Events.On 100Hz"/></Component>
   <Component Classname="BuiltIn.FuncUser" Name="Root.Engine.Init" Filename="Engine Init.m1scr"><Props SelectedTrigger="Parent.Parent.Events.On Startup"/></Component>
@@ -197,6 +239,34 @@ mod tests {
             assert!(names.contains(&"Root.Engine.Speed"), "got {names:?}");
             // Temperature is tagged Vehicle, not Engine.
             assert!(!names.contains(&"Root.Engine.Temperature"), "got {names:?}");
+        });
+    }
+
+    #[test]
+    fn quoted_native_tags_and_clock_labels_do_not_widen_queries() {
+        let store = loaded();
+        store.with_project(|project| {
+            let names = |q: &str| {
+                workspace_symbols(project.unwrap(), q)
+                    .into_iter()
+                    .map(|s| s.name)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                names(r#"tag:"Cooling Fan" temp"#),
+                ["Root.Engine.Temperature"]
+            );
+            assert_eq!(names("rate:100Hz"), ["Root.Engine.Update"]);
+            assert_eq!(names("rate:100hZ"), names("rate:100"));
+            for query in [
+                r#"tag:"Cooling Fan"#,
+                "rate:unknown",
+                "rate:NaN",
+                "rate:",
+                "rate:0Hz",
+            ] {
+                assert!(names(query).is_empty(), "{query}");
+            }
         });
     }
 
